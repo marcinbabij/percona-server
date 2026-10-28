@@ -412,6 +412,28 @@ inline int cmp_data(ulint mtype, ulint prtype, bool is_asc, const byte *data1,
     return ((len1 == UNIV_SQL_NULL) == is_asc ? -1 : 1);
   }
 
+  /* Integers and system columns are stored big-endian, signed integers with
+  the sign bit flipped, so values of equal length compare as unsigned
+  numbers. This is the common case in B-tree searches; the generic loop
+  below walks byte by byte. */
+  if ((mtype == DATA_INT || mtype == DATA_SYS || mtype == DATA_SYS_CHILD) &&
+      len1 == len2) {
+    int ret;
+    if (len1 == 4) {
+      const uint32_t a = mach_read_from_4(data1);
+      const uint32_t b = mach_read_from_4(data2);
+      ret = (a > b) - (a < b);
+    } else if (len1 == 8) {
+      const uint64_t a = mach_read_from_8(data1);
+      const uint64_t b = mach_read_from_8(data2);
+      ret = (a > b) - (a < b);
+    } else {
+      ret = memcmp(data1, data2, len1);
+      ret = (ret > 0) - (ret < 0);
+    }
+    return is_asc ? ret : -ret;
+  }
+
   ulint pad;
 
   switch (mtype) {
