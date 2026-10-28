@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <algorithm>
+#include <unordered_map>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -6713,6 +6714,43 @@ static bool key_uses_partial_cols(TABLE *table, uint keyno) {
                   contain scan parameters.
 */
 
+namespace {
+/**
+  Cache of records_in_range() estimates for statements of stored programs.
+  Such a statement is optimized again on every execution, and each index
+  dive is a B-tree descent; the estimates only steer the plan choice, so
+  reusing the previous one is safe. The key is the statement's LEX, which
+  lives as long as the stored program in the session's cache; every
+  DIVE_CACHE_REFRESH-th use dives again so the estimate follows the data.
+  Thread-local: a stale entry of a freed LEX is at worst a poor estimate.
+*/
+struct Dive_cache_key {
+  const void *stmt;
+  const TABLE_SHARE *share;
+  uint keyno;
+  uint range_no;
+  bool operator==(const Dive_cache_key &o) const {
+    return stmt == o.stmt && share == o.share && keyno == o.keyno &&
+           range_no == o.range_no;
+  }
+};
+struct Dive_cache_hash {
+  size_t operator()(const Dive_cache_key &k) const {
+    return std::hash<const void *>()(k.stmt) * 31 +
+           std::hash<const void *>()(k.share) * 7 + k.keyno * 131 + k.range_no;
+  }
+};
+struct Dive_cache_entry {
+  ha_rows rows;
+  uint uses;
+};
+constexpr uint DIVE_CACHE_REFRESH = 64;
+constexpr size_t DIVE_CACHE_MAX_ENTRIES = 4096;
+thread_local std::unordered_map<Dive_cache_key, Dive_cache_entry,
+                                Dive_cache_hash>
+    dive_cache;
+}  // namespace
+
 ha_rows handler::multi_range_read_info_const(uint keyno, RANGE_SEQ_IF *seq,
                                              void *seq_init_param,
                                              uint n_ranges_arg [[maybe_unused]],
@@ -6813,9 +6851,28 @@ ha_rows handler::multi_range_read_info_const(uint keyno, RANGE_SEQ_IF *seq,
     } else {
       DBUG_EXECUTE_IF("crash_records_in_range", DBUG_SUICIDE(););
       assert(min_endp || max_endp);
-      rows = table->pos_in_table_list->is_derived_unfinished_materialization()
-                 ? HA_POS_ERROR
-                 : this->records_in_range(keyno, min_endp, max_endp);
+      if (table->pos_in_table_list->is_derived_unfinished_materialization()) {
+        rows = HA_POS_ERROR;
+      } else if (thd != nullptr && thd->sp_runtime_ctx != nullptr) {
+        const Dive_cache_key key{thd->lex, table->s, keyno, n_ranges};
+        auto it = dive_cache.find(key);
+        if (it != dive_cache.end() &&
+            ++it->second.uses % DIVE_CACHE_REFRESH != 0) {
+          rows = it->second.rows;
+        } else {
+          rows = this->records_in_range(keyno, min_endp, max_endp);
+          if (rows != HA_POS_ERROR) {
+            if (it != dive_cache.end()) {
+              it->second.rows = rows;
+            } else {
+              if (dive_cache.size() >= DIVE_CACHE_MAX_ENTRIES) dive_cache.clear();
+              dive_cache.emplace(key, Dive_cache_entry{rows, 0});
+            }
+          }
+        }
+      } else {
+        rows = this->records_in_range(keyno, min_endp, max_endp);
+      }
       if (rows == HA_POS_ERROR) {
         /* Can't scan one range => can't do MRR scan at all */
         return HA_POS_ERROR;
