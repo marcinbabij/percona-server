@@ -9153,6 +9153,15 @@ static void set_templ_icp(mysql_row_templ_t *templ, const dict_index_t *index,
   templ->icp_rec_field_no = icp_field_no;
 }
 
+ha_innobase::Template_state ha_innobase::template_state() const {
+  return {m_prebuilt->template_type, m_prebuilt->n_template,
+          m_prebuilt->null_bitmap_len, m_prebuilt->need_to_access_clustered != 0,
+          m_prebuilt->templ_contains_blob != 0,
+          m_prebuilt->templ_contains_fixed_point != 0,
+          m_prebuilt->mysql_prefix_len, m_prebuilt->idx_cond,
+          m_prebuilt->idx_cond_n_cols};
+}
+
 /** Builds a 'template' to the m_prebuilt struct. The template is used in fast
 retrieval of just those column values MySQL needs in its processing.
 @param[in] whole_row true if access is needed to a whole row, false if accessing
@@ -9200,6 +9209,28 @@ void ha_innobase::build_template(bool whole_row) {
       fetch_primary_key_cols = true;
     }
   }
+
+  const bool icp =
+      active_index != MAX_KEY && active_index == pushed_idx_cond_keyno;
+
+#if defined(UNIV_DEBUG) && !defined(UNIV_DEBUG_VALGRIND)
+  /* Build the template anyway and check that it is the kept one. Not with
+  Valgrind: template padding and unused fields are undefined there, see the
+  memset() below. */
+  const bool keep_template = template_key_matches(
+      whole_row, fetch_all_in_key, fetch_primary_key_cols, icp);
+  std::vector<mysql_row_templ_t> kept_template;
+  const Template_state kept_state = template_state();
+  if (keep_template) {
+    kept_template.assign(m_prebuilt->mysql_template,
+                         m_prebuilt->mysql_template + m_prebuilt->n_template);
+  }
+#else
+  if (template_key_matches(whole_row, fetch_all_in_key, fetch_primary_key_cols,
+                           icp)) {
+    return;
+  }
+#endif /* UNIV_DEBUG && !UNIV_DEBUG_VALGRIND */
 
   clust_index = m_prebuilt->table->first_index();
 
@@ -9454,6 +9485,92 @@ void ha_innobase::build_template(bool whole_row) {
 
       templ->rec_field_no = templ->clust_rec_field_no;
     }
+  }
+
+#if defined(UNIV_DEBUG) && !defined(UNIV_DEBUG_VALGRIND)
+  if (keep_template) {
+    ut_a(m_prebuilt->n_template == kept_template.size());
+    ut_a(template_state() == kept_state);
+    ut_a(!memcmp(m_prebuilt->mysql_template, kept_template.data(),
+                 kept_template.size() * sizeof(mysql_row_templ_t)));
+  }
+#endif /* UNIV_DEBUG && !UNIV_DEBUG_VALGRIND */
+
+  template_key_store(whole_row, fetch_all_in_key, fetch_primary_key_cols, icp);
+}
+
+bool ha_innobase::template_key_matches(bool whole_row, bool fetch_all_in_key,
+                                       bool fetch_primary_key_cols, bool icp) {
+  const Template_key &key = m_template_key;
+
+  if (!key.valid || m_prebuilt->mysql_template == nullptr ||
+      m_prebuilt->template_type == ROW_MYSQL_NO_TEMPLATE ||
+      m_prebuilt->template_type == ROW_MYSQL_DUMMY_TEMPLATE ||
+      key.table != table || key.ib_table != m_prebuilt->table ||
+      key.index != m_prebuilt->index ||
+      key.whole_row != whole_row || key.fetch_all_in_key != fetch_all_in_key ||
+      key.fetch_primary_key_cols != fetch_primary_key_cols ||
+      key.read_just_key != (m_prebuilt->read_just_key != 0) ||
+      key.icp != icp || (icp && key.active_index != active_index)) {
+    return false;
+  }
+
+  /* The columns are chosen by read_set and write_set unless the whole row
+  is fetched. */
+  if (!whole_row) {
+    const size_t n_bytes = bitmap_buffer_size(table->s->fields);
+
+    if (memcmp(key.read_set, table->read_set->bitmap, n_bytes) != 0 ||
+        memcmp(key.write_set, table->write_set->bitmap, n_bytes) != 0) {
+      return false;
+    }
+  }
+
+  /* row_search_mvcc() may have switched rec_field_no to the positions in
+  the secondary index, see use_secondary_index(); build_template() sets them
+  to the positions in the clustered index. */
+  const dict_index_t *clust_index = m_prebuilt->table->first_index();
+  const dict_index_t *index = whole_row ? clust_index : m_prebuilt->index;
+
+  if (index != clust_index && m_prebuilt->need_to_access_clustered) {
+    for (size_t i = 0; i < m_prebuilt->n_template; i++) {
+      mysql_row_templ_t *templ = &m_prebuilt->mysql_template[i];
+
+      templ->rec_field_no = templ->clust_rec_field_no;
+    }
+  }
+
+  return true;
+}
+
+void ha_innobase::template_key_store(bool whole_row, bool fetch_all_in_key,
+                                     bool fetch_primary_key_cols, bool icp) {
+  Template_key &key = m_template_key;
+  const uint n_fields = table->s->fields;
+
+  key.valid = n_fields <= TEMPLATE_KEY_MAX_FIELDS &&
+              table->read_set->n_bits == n_fields &&
+              table->write_set->n_bits == n_fields;
+
+  if (!key.valid) {
+    return;
+  }
+
+  key.whole_row = whole_row;
+  key.fetch_all_in_key = fetch_all_in_key;
+  key.fetch_primary_key_cols = fetch_primary_key_cols;
+  key.read_just_key = m_prebuilt->read_just_key != 0;
+  key.icp = icp;
+  key.table = table;
+  key.ib_table = m_prebuilt->table;
+  key.index = m_prebuilt->index;
+  key.active_index = active_index;
+
+  if (!whole_row) {
+    const size_t n_bytes = bitmap_buffer_size(n_fields);
+
+    memcpy(key.read_set, table->read_set->bitmap, n_bytes);
+    memcpy(key.write_set, table->write_set->bitmap, n_bytes);
   }
 }
 
