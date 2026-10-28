@@ -42,6 +42,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "gis0type.h"
 #include "page0cur.h"
 #include "univ.i"
+#include "ut0counter.h"
 
 /** Mode flags for btr_cur operations; these can be ORed */
 enum {
@@ -756,11 +757,13 @@ is still a good change of success a little later.  Sleep this many
 milliseconds between retries. */
 constexpr uint32_t BTR_CUR_RETRY_SLEEP_TIME_MS = 50;
 
-/** Number of searches down the B-tree in btr_cur_search_to_nth_level(). */
-extern ulint btr_cur_n_non_sea;
+/** Number of searches down the B-tree in btr_cur_search_to_nth_level().
+Sharded: every search by every thread updates it, a plain global counter
+makes its cache line bounce between all cores. */
+extern ib_counter_t<ulint, 64> btr_cur_n_non_sea;
 /** Number of successful adaptive hash index lookups in
 btr_cur_search_to_nth_level(). */
-extern ulint btr_cur_n_sea;
+extern ib_counter_t<ulint, 64> btr_cur_n_sea;
 /** Old value of btr_cur_n_non_sea.  Copied by
 srv_refresh_innodb_monitor_stats().  Referenced by
 srv_printf_innodb_monitor(). */

@@ -123,10 +123,10 @@ throughput clearly from about 100000. */
 constexpr uint32_t BTR_CUR_FINE_HISTORY_LENGTH = 100000;
 
 /** Number of searches down the B-tree in btr_cur_search_to_nth_level(). */
-ulint btr_cur_n_non_sea = 0;
+ib_counter_t<ulint, 64> btr_cur_n_non_sea;
 /** Number of successful adaptive hash index lookups in
 btr_cur_search_to_nth_level(). */
-ulint btr_cur_n_sea = 0;
+ib_counter_t<ulint, 64> btr_cur_n_sea;
 /** Old value of btr_cur_n_non_sea.  Copied by
 srv_refresh_innodb_monitor_stats().  Referenced by
 srv_printf_innodb_monitor(). */
@@ -808,11 +808,11 @@ void btr_cur_search_to_nth_level(
     ut_ad(cursor->up_match != ULINT_UNDEFINED || mode != PAGE_CUR_GE);
     ut_ad(cursor->up_match != ULINT_UNDEFINED || mode != PAGE_CUR_LE);
     ut_ad(cursor->low_match != ULINT_UNDEFINED || mode != PAGE_CUR_LE);
-    btr_cur_n_sea++;
+    btr_cur_n_sea.inc();
 
     return;
   }
-  btr_cur_n_non_sea++;
+  btr_cur_n_non_sea.inc();
   DBUG_EXECUTE_IF("non_ahi_search",
                   assert(!strcmp(index->table->name.m_name, "test/t1")););
 
