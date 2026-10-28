@@ -43,6 +43,7 @@
 #include <random>  // std::uniform_real_distribution
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "keycache.h"
@@ -6681,6 +6682,72 @@ static bool key_uses_partial_cols(TABLE *table, uint keyno) {
  * Default MRR implementation (MRR to non-MRR converter)
  ***************************************************************************/
 
+namespace {
+/**
+  Cache of records_in_range() estimates for statements of stored programs.
+  Estimates steer plan choice. Refresh every 64th use because both the data
+  and parameter values can change between executions. Statement and table
+  version identities distinguish objects allocated at a recycled address.
+  The key has no range bounds: two range sets on the same index of the same
+  table reference (index merge disjuncts, per-row dynamic range) share
+  estimates until the refresh.
+*/
+struct Dive_cache_key {
+  uint64_t stmt;
+  ulonglong table;
+  const Table_ref *table_ref;
+  uint keyno;
+  uint range_no;
+  bool operator==(const Dive_cache_key &) const = default;
+};
+struct Dive_cache_hash {
+  size_t operator()(const Dive_cache_key &k) const {
+    return std::hash<uint64_t>()(k.stmt) * 31 +
+           std::hash<ulonglong>()(k.table) * 7 + k.keyno * 131 + k.range_no;
+  }
+};
+struct Dive_cache_entry {
+  ha_rows rows;
+  uint uses;
+};
+constexpr uint DIVE_CACHE_REFRESH = 64;
+constexpr size_t DIVE_CACHE_MAX_ENTRIES = 4096;
+/** Last LEX::dive_cache_id handed out */
+std::atomic<uint64_t> dive_cache_last_id{0};
+thread_local std::unordered_map<Dive_cache_key, Dive_cache_entry,
+                                Dive_cache_hash>
+    dive_cache;
+ha_rows sp_records_in_range(handler *file, THD *thd, uint keyno, uint range_no,
+                            key_range *min_key, key_range *max_key) {
+  if (thd->sp_runtime_ctx == nullptr)
+    return file->records_in_range(keyno, min_key, max_key);
+
+  LEX *const lex = thd->lex;
+  if (lex->dive_cache_id == 0)
+    lex->dive_cache_id =
+        dive_cache_last_id.fetch_add(1, std::memory_order_relaxed) + 1;
+  const TABLE *table = file->get_table();
+  const Dive_cache_key key{lex->dive_cache_id, table->s->table_map_id,
+                           table->pos_in_table_list, keyno, range_no};
+  auto it = dive_cache.find(key);
+  if (it != dive_cache.end()) {
+    if (++it->second.uses < DIVE_CACHE_REFRESH) return it->second.rows;
+    dive_cache.erase(it);
+  }
+  const ha_rows rows = file->records_in_range(keyno, min_key, max_key);
+  // A zero estimate can prove an empty range for this execution only.
+  if (rows != 0 && rows != HA_POS_ERROR) {
+    if (dive_cache.size() >= DIVE_CACHE_MAX_ENTRIES) dive_cache.clear();
+    try {
+      dive_cache.emplace(key, Dive_cache_entry{rows, 0});
+    } catch (const std::bad_alloc &) {
+      // Caching is optional; the fresh estimate stays valid.
+    }
+  }
+  return rows;
+}
+}  // namespace
+
 /**
   Get cost and other information about MRR scan over a known list of ranges
 
@@ -6813,9 +6880,9 @@ ha_rows handler::multi_range_read_info_const(uint keyno, RANGE_SEQ_IF *seq,
     } else {
       DBUG_EXECUTE_IF("crash_records_in_range", DBUG_SUICIDE(););
       assert(min_endp || max_endp);
-      rows = table->pos_in_table_list->is_derived_unfinished_materialization()
-                 ? HA_POS_ERROR
-                 : this->records_in_range(keyno, min_endp, max_endp);
+      if (table->pos_in_table_list->is_derived_unfinished_materialization())
+        return HA_POS_ERROR;
+      rows = sp_records_in_range(this, thd, keyno, n_ranges, min_endp, max_endp);
       if (rows == HA_POS_ERROR) {
         /* Can't scan one range => can't do MRR scan at all */
         return HA_POS_ERROR;

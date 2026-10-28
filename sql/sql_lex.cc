@@ -431,6 +431,8 @@ void LEX::reset() {
   m_current_query_block = nullptr;
   all_query_blocks_list = nullptr;
 
+  // A reparsed or reused (THD::main_lex) LEX is a new statement.
+  dive_cache_id = 0;
   bulk_insert_row_cnt = 0;
 
   purge_value_list.clear();

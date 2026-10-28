@@ -4678,6 +4678,13 @@ struct LEX : public Query_tables_list {
 
   class Explain_format *explain_format{nullptr};
 
+  /**
+    Key of this statement in the index dive estimate cache of stored
+    program statements (handler.cc), 0 until its first lookup after reset().
+    Unlike the LEX address, it is never reused by a later statement.
+  */
+  uint64_t dive_cache_id{0};
+
   // Maximum execution time for a statement.
   ulong max_execution_time;
 
