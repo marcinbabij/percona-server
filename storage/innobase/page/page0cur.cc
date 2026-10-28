@@ -866,6 +866,15 @@ static void page_cur_insert_rec_write_log(
   const byte *log_end;
   ulint i;
 
+  /* Page reorganization copies every record with logging switched off;
+  skip computing the offsets of both records when nothing is written.
+  mlog_open() would only mark the mini-transaction as modified. */
+  if (mtr_get_log_mode(mtr) == MTR_LOG_NONE ||
+      mtr_get_log_mode(mtr) == MTR_LOG_NO_REDO) {
+    mtr->set_modified();
+    return;
+  }
+
   /* Avoid REDO logging to save on costly IO because
   temporary tables are not recovered during crash recovery. */
   if (index->table->is_temporary()) {
