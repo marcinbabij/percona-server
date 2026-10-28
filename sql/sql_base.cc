@@ -5708,6 +5708,27 @@ bool get_and_lock_tablespace_names(THD *thd, Table_ref *tables_start,
 bool lock_table_names(THD *thd, Table_ref *tables_start, Table_ref *tables_end,
                       ulong lock_wait_timeout, uint flags,
                       Prealloced_array<MDL_request *, 1> *schema_reqs) {
+  /*
+    Fast path for DML: only DDL, LOCK TABLES and tables to be created need
+    the locks taken below. When no table in the list needs them, every
+    phase of this function and get_and_lock_tablespace_names() is a no-op,
+    but would still build hash sets and MDL requests for each statement.
+  */
+  if (thd->lex->sql_command != SQLCOM_CREATE_TABLE &&
+      thd->lex->sql_command != SQLCOM_ALTER_TABLE) {
+    bool needs_locks = false;
+    for (Table_ref *t = tables_start; t && t != tables_end;
+         t = t->next_global) {
+      if (!is_temporary_table_being_opened(t) &&
+          (t->mdl_request.is_ddl_or_lock_tables_lock_request() ||
+           t->open_strategy == Table_ref::OPEN_FOR_CREATE)) {
+        needs_locks = true;
+        break;
+      }
+    }
+    if (!needs_locks) return false;
+  }
+
   MDL_request_list mdl_requests;
   Table_ref *table;
   MDL_request global_request;
