@@ -384,6 +384,16 @@ static int cmp_whole_field(ulint mtype, ulint prtype, bool is_asc,
   return (cmp);
 }
 
+/* InnoDB stores integer keys big-endian with the sign bit biased: 4 and 8
+byte ones compare as unsigned numbers. */
+static inline int cmp_integer_bytes(const byte *lhs, const byte *rhs,
+                                    size_t length) {
+  ut_ad(length == 4 || length == 8);
+  const uint64_t a = length == 4 ? mach_read_from_4(lhs) : mach_read_from_8(lhs);
+  const uint64_t b = length == 4 ? mach_read_from_4(rhs) : mach_read_from_8(rhs);
+  return (a > b) - (a < b);
+}
+
 /** Compare two data fields.
 @param[in]      mtype   main type
 @param[in]      prtype  precise type
@@ -410,6 +420,12 @@ inline int cmp_data(ulint mtype, ulint prtype, bool is_asc, const byte *data1,
     /* We define the SQL null to be the smallest possible
     value of a field. */
     return ((len1 == UNIV_SQL_NULL) == is_asc ? -1 : 1);
+  }
+
+  if ((mtype == DATA_INT || mtype == DATA_SYS || mtype == DATA_SYS_CHILD) &&
+      len1 == len2 && (len1 == 4 || len1 == 8)) {
+    const int cmp = cmp_integer_bytes(data1, data2, len1);
+    return is_asc ? cmp : -cmp;
   }
 
   ulint pad;
