@@ -210,6 +210,7 @@ bool Sql_cmd_update::check_privileges(THD *thd) {
 
   thd->want_privilege = SELECT_ACL;
   if (select->where_cond() != nullptr &&
+      !table_privileges_cover_columns(thd, SELECT_ACL) &&
       select->where_cond()->walk(&Item::check_column_privileges,
                                  enum_walk::PREFIX, pointer_cast<uchar *>(thd)))
     return true;

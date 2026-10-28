@@ -2163,10 +2163,9 @@ bool Query_block::optimize(THD *thd, bool finalize_access_paths) {
   @param thd      thread handler
 
   @returns false if success, true if error (insufficient privileges)
-
-  @todo - skip this if we have table SELECT privileges for all tables
 */
 bool Query_block::check_column_privileges(THD *thd) {
+  if (table_privileges_cover_columns(thd, SELECT_ACL)) return false;
   const Column_privilege_tracker tracker(thd, SELECT_ACL);
 
   for (Item *item : visible_fields()) {
@@ -2243,6 +2242,25 @@ bool check_privileges_for_join(THD *thd, mem_root_deque<Table_ref *> *tables) {
   return false;
 }
 
+bool table_privileges_cover_columns(THD *thd, Access_bitmask want) {
+  /*
+    check_grant_column() returns at once when the table-level privileges
+    (Table_ref::grant.privilege, computed by check_all_table_privileges())
+    contain the wanted ones. Only plain base tables qualify; views, derived
+    tables and trigger fields check column privileges in other ways.
+  */
+  if (thd->in_sub_stmt & SUB_STMT_TRIGGER) return false;
+  const Table_ref *const end = thd->lex->first_not_own_table();
+  for (const Table_ref *tr = thd->lex->query_tables; tr != nullptr && tr != end;
+       tr = tr->next_global) {
+    if (!tr->is_base_table() || tr->is_internal() ||
+        tr->referencing_view != nullptr || tr->belong_to_view != nullptr ||
+        (tr->grant.privilege & want) != want)
+      return false;
+  }
+  return true;
+}
+
 /**
   Check privileges for column references in an item list
 
@@ -2255,6 +2273,7 @@ bool check_privileges_for_join(THD *thd, mem_root_deque<Table_ref *> *tables) {
 bool check_privileges_for_list(THD *thd, const mem_root_deque<Item *> &items,
                                Access_bitmask privileges) {
   thd->want_privilege = privileges;
+  if (table_privileges_cover_columns(thd, privileges)) return false;
   for (Item *item : items) {
     if (item->walk(&Item::check_column_privileges, enum_walk::PREFIX,
                    pointer_cast<uchar *>(thd)))
