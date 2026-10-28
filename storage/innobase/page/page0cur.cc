@@ -866,20 +866,19 @@ static void page_cur_insert_rec_write_log(
   const byte *log_end;
   ulint i;
 
-  /* Avoid REDO logging to save on costly IO because
-  temporary tables are not recovered during crash recovery. */
-  if (index->table->is_temporary()) {
-    byte *log_ptr = nullptr;
-    if (!mlog_open(mtr, 0, log_ptr)) {
-      return;
-    }
-    mlog_close(mtr, log_ptr);
-    log_ptr = nullptr;
-  }
-
   ut_a(rec_size < UNIV_PAGE_SIZE);
   ut_ad(page_align(insert_rec) == page_align(cursor_rec));
   ut_ad(!page_rec_is_comp(insert_rec) == !dict_table_is_comp(index->table));
+
+  /* Page reorganization copies every record with logging switched off, and
+  temporary tables are not redo logged: skip computing the offsets of both
+  records when nothing is written. mlog_open() would only mark the
+  mini-transaction as modified. */
+  if (mtr_get_log_mode(mtr) == MTR_LOG_NONE ||
+      mtr_get_log_mode(mtr) == MTR_LOG_NO_REDO) {
+    mtr->set_modified();
+    return;
+  }
 
   {
     mem_heap_t *heap = nullptr;
