@@ -5481,12 +5481,6 @@ end:
 
 namespace {
 
-struct schema_hash {
-  size_t operator()(const Table_ref *table) const {
-    return std::hash<std::string>()(std::string(table->db, table->db_length));
-  }
-};
-
 struct schema_key_equal {
   bool operator()(const Table_ref *a, const Table_ref *b) const {
     return a->db_length == b->db_length &&
@@ -5718,8 +5712,10 @@ bool lock_table_names(THD *thd, Table_ref *tables_start, Table_ref *tables_end,
   Table_ref *table;
   MDL_request global_request;
   MDL_request backup_lock_request;
-  malloc_unordered_set<Table_ref *, schema_hash, schema_key_equal> schema_set(
-      PSI_INSTRUMENT_ME);
+  /* Distinct schemas of the tables; filled only for DDL and LOCK TABLES and
+     usually holding 1-3 entries, so a linear scan of a preallocated array
+     avoids the bucket allocation an unordered_set did for every statement. */
+  Prealloced_array<const Table_ref *, 8> schema_set(PSI_INSTRUMENT_ME);
   bool need_global_read_lock_protection = false;
   bool acquire_backup_lock = false;
   MDL_request percona_backup_request;
@@ -5772,8 +5768,12 @@ bool lock_table_names(THD *thd, Table_ref *tables_start, Table_ref *tables_end,
         return true;
       }
 
-      if (!(flags & MYSQL_OPEN_SKIP_SCOPED_MDL_LOCK)) {
-        schema_set.insert(table);
+      if (!(flags & MYSQL_OPEN_SKIP_SCOPED_MDL_LOCK) &&
+          std::none_of(schema_set.begin(), schema_set.end(),
+                       [table](const Table_ref *t) {
+                         return schema_key_equal()(t, table);
+                       })) {
+        schema_set.push_back(table);
       }
       need_global_read_lock_protection = true;
     }
