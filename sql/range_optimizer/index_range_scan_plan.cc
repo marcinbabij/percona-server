@@ -823,6 +823,25 @@ void trace_basic_info_index_range_scan(THD *thd, const AccessPath *path,
   }
 }
 
+/**
+  Whether the range tree of index idx is one point over all user-defined key
+  parts of a unique index without nullable parts, so it selects at most one
+  row and its estimate needs no index dive.
+*/
+static bool is_unique_single_point(const RANGE_OPT_PARAM *param, uint idx,
+                                   const SEL_ROOT *root) {
+  const KEY &key = param->table->key_info[param->real_keynr[idx]];
+  if (!(key.flags & HA_NOSAME) || (key.flags & HA_NULL_PART_KEY)) return false;
+  uint parts = 0;
+  for (const SEL_ROOT *r = root; r != nullptr; parts++) {
+    if (r->type != SEL_ROOT::Type::KEY_RANGE || r->elements != 1) return false;
+    const SEL_ARG *arg = r->root;
+    if (arg->part != parts || !arg->is_singlepoint()) return false;
+    r = arg->next_key_part;
+  }
+  return parts >= key.user_defined_key_parts;
+}
+
 AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
                                  SEL_TREE *tree, bool index_read_must_be_used,
                                  bool update_tbl_stats,
@@ -853,6 +872,24 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
   bool force_index_merge =
       idx_merge_hint_state(thd, param->table, &use_cheapest_index_merge);
 
+  /*
+    A single-table UPDATE or DELETE whose condition fixes all parts of a
+    unique index reads at most one row through that index. Estimating the
+    other indexes costs an index dive each and cannot give a better plan.
+  */
+  uint unique_point_idx = MAX_KEY;
+  if ((thd->lex->sql_command == SQLCOM_UPDATE ||
+       thd->lex->sql_command == SQLCOM_DELETE) &&
+      !force_index_merge && !ror_only && !index_read_must_be_used) {
+    for (idx = 0; idx < param->keys; idx++) {
+      if (tree->keys[idx] != nullptr &&
+          is_unique_single_point(param, idx, tree->keys[idx])) {
+        unique_point_idx = idx;
+        break;
+      }
+    }
+  }
+
   for (idx = 0; idx < param->keys; idx++) {
     key = tree->keys[idx];
     if (key) {
@@ -862,6 +899,7 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
       uint keynr = param->real_keynr[idx];
       if (key->type == SEL_ROOT::Type::MAYBE_KEY || key->root->maybe_flag)
         needed_reg->set_bit(keynr);
+      if (unique_point_idx != MAX_KEY && idx != unique_point_idx) continue;
 
       bool read_index_only =
           index_read_must_be_used
