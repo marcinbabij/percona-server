@@ -19331,10 +19331,17 @@ int ha_innobase::extra(enum ha_extra_function operation)
 /*!< in: HA_EXTRA_FLUSH or some other flag */
 {
   if (m_prebuilt->table) {
+    THD *thd = ha_thd();
+
+    /* Statements enter InnoDB through external_lock() or start_stmt(),
+    which refresh the transaction from the session settings; here only
+    the transaction of the handle must be the one of the session. */
 #ifdef UNIV_DEBUG
     if (m_prebuilt->table->n_ref_count > 0)
 #endif /* UNIV_DEBUG */
-      update_thd();
+      if (m_user_thd != thd || m_prebuilt->trx != thd_to_trx(thd)) {
+        update_thd(thd);
+      }
   }
 
   /* Warning: since it is not sure that MySQL calls external_lock
