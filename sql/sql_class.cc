@@ -932,11 +932,20 @@ void THD::store_cached_properties(cached_properties prop_mask) {
             static_cast<int>(prop_mask) & static_cast<int>(property));
   };
 
-  if (is_selected(cached_properties::IS_ALIVE))
-    m_cached_is_connection_alive.store(m_protocol->connection_alive());
+  /* Called from hot getters; the values rarely change, so avoid the
+     sequentially consistent store (a full barrier) when nothing changed.
+     Readers in other threads only need an eventually consistent value. */
+  if (is_selected(cached_properties::IS_ALIVE)) {
+    const bool alive = m_protocol->connection_alive();
+    if (m_cached_is_connection_alive.load(std::memory_order_relaxed) != alive)
+      m_cached_is_connection_alive.store(alive, std::memory_order_relaxed);
+  }
 
-  if (is_selected(cached_properties::RW_STATUS))
-    m_cached_rw_status.store(m_protocol->get_rw_status());
+  if (is_selected(cached_properties::RW_STATUS)) {
+    const uint rw_status = m_protocol->get_rw_status();
+    if (m_cached_rw_status.load(std::memory_order_relaxed) != rw_status)
+      m_cached_rw_status.store(rw_status, std::memory_order_relaxed);
+  }
 }
 
 void THD::copy_table_access_properties(THD *thd) {
