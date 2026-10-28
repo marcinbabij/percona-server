@@ -690,6 +690,25 @@ class ha_innobase : public handler {
   accessing individual fields is enough */
   void build_template(bool whole_row);
 
+  /** Checks whether build_template() would build the template that it
+  built last time, and if so, undoes the changes that row_search_mvcc()
+  may have made to it.
+  @param[in] whole_row              true if the whole row is fetched
+  @param[in] fetch_all_in_key       true if all columns in the key are fetched
+  @param[in] fetch_primary_key_cols true if the primary key columns are fetched
+  @param[in] icp                    true if an index condition is pushed down
+  @return true if the current template can be kept */
+  bool template_key_matches(bool whole_row, bool fetch_all_in_key,
+                            bool fetch_primary_key_cols, bool icp);
+
+  /** Remembers the inputs of the template that build_template() built.
+  @param[in] whole_row              true if the whole row is fetched
+  @param[in] fetch_all_in_key       true if all columns in the key are fetched
+  @param[in] fetch_primary_key_cols true if the primary key columns are fetched
+  @param[in] icp                    true if an index condition is pushed down */
+  void template_key_store(bool whole_row, bool fetch_all_in_key,
+                          bool fetch_primary_key_cols, bool icp);
+
   /** Returns statistics information of the table to the MySQL interpreter, in
   various fields of the handle object.
   @param[in]    flag            what information is requested
@@ -811,6 +830,35 @@ class ha_innobase : public handler {
 
   /** If mysql has locked with external_lock() */
   bool m_mysql_has_locked;
+
+  /** Maximum number of columns for which the inputs of build_template()
+  are remembered */
+  static constexpr uint TEMPLATE_KEY_MAX_FIELDS = 256;
+
+  /** Number of bitmap words for TEMPLATE_KEY_MAX_FIELDS columns */
+  static constexpr uint TEMPLATE_KEY_WORDS =
+      TEMPLATE_KEY_MAX_FIELDS / (8 * sizeof(my_bitmap_map));
+
+  /** Inputs of the last template built by build_template(). The template
+  depends only on these and on the table definition, so a statement that
+  uses the handle the same way as the previous one keeps it. */
+  struct Template_key {
+    /** false if the template has to be built */
+    bool valid{false};
+    bool whole_row{false};
+    bool fetch_all_in_key{false};
+    bool fetch_primary_key_cols{false};
+    bool read_just_key{false};
+    bool icp{false};
+    const TABLE *table{nullptr};
+    const dict_table_t *ib_table{nullptr};
+    const dict_index_t *index{nullptr};
+    uint active_index{MAX_KEY};
+    /** Copies of the words of table->read_set and table->write_set; not
+    used for a whole row */
+    my_bitmap_map read_set[TEMPLATE_KEY_WORDS];
+    my_bitmap_map write_set[TEMPLATE_KEY_WORDS];
+  } m_template_key;
 
   /** Get the table stats.
   @param[in]  flag       flag indicating which statistics to return
