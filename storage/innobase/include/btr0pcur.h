@@ -393,6 +393,19 @@ struct btr_pcur_t {
   @param[in]        src               From which the info is copied */
   static void copy_stored_position(btr_pcur_t *dst, const btr_pcur_t *src);
 
+  /** Stores the current block and its modify clock in the stored position,
+  keeping the stored ordering fields. Used after an operation moved the
+  record under the cursor within its page without changing its ordering
+  fields, e.g. an update that changed the record size.
+  @param[in]        mtr               Mini-transaction holding the page latch. */
+  void refresh_stored_block(mtr_t *mtr);
+
+  /** Copies the position and the stored block of a cursor whose stored
+  position was copied from this cursor and then refreshed with
+  refresh_stored_block(); the stored ordering fields are the same.
+  @param[in]        src               Cursor to copy from. */
+  void copy_refreshed_position(const btr_pcur_t *src);
+
   /** Allocates memory for a persistent cursor object and initializes
   the cursor.
   @return own: persistent cursor */
@@ -430,6 +443,9 @@ struct btr_pcur_t {
   }
 
  private:
+  /** Capture the block and its clock under the page latch. */
+  void store_block_hint(buf_block_t *block);
+
   /** Moves the persistent cursor backward if it is on the first record
   of the page. Commits mtr. Note that to prevent a possible deadlock, the
   operation first stores the position of the cursor, commits mtr, acquires

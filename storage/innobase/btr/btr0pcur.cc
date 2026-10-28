@@ -141,10 +141,7 @@ void btr_pcur_t::store_position(mtr_t *mtr) {
 
   m_old_rec = dict_index_copy_rec_order_prefix(index, rec, &m_old_n_fields,
                                                &m_old_rec_buf, &m_buf_size);
-  m_block_when_stored.store(block);
-
-  m_modify_clock = block->get_modify_clock(
-      IF_DEBUG(fsp_is_system_temporary(block->page.id.space())));
+  store_block_hint(block);
 }
 
 void btr_pcur_t::copy_stored_position(btr_pcur_t *dst, const btr_pcur_t *src) {
@@ -176,6 +173,41 @@ void btr_pcur_t::copy_stored_position(btr_pcur_t *dst, const btr_pcur_t *src) {
     dst->m_old_rec = dst->m_old_rec_buf + (src->m_old_rec - src->m_old_rec_buf);
   }
   dst->m_old_n_fields = src->m_old_n_fields;
+}
+
+void btr_pcur_t::store_block_hint(buf_block_t *block) {
+  m_block_when_stored.store(block);
+  m_modify_clock = block->get_modify_clock(
+      IF_DEBUG(fsp_is_system_temporary(block->page.id.space())));
+}
+
+void btr_pcur_t::refresh_stored_block(mtr_t *mtr [[maybe_unused]]) {
+  ut_ad(m_old_stored);
+  ut_ad(m_rel_pos == BTR_PCUR_ON);
+  ut_ad(is_on_user_rec());
+
+  auto block = get_block();
+
+  ut_ad(mtr_memo_contains(mtr, block, MTR_MEMO_PAGE_X_FIX) ||
+        mtr_memo_contains(mtr, block, MTR_MEMO_PAGE_S_FIX));
+
+  /* An optimistic restore_position() checks in debug builds that the record
+  still has the stored ordering fields. */
+  store_block_hint(block);
+}
+
+void btr_pcur_t::copy_refreshed_position(const btr_pcur_t *src) {
+  ut_ad(m_old_stored);
+  ut_ad(src->m_old_stored);
+  ut_ad(m_rel_pos == BTR_PCUR_ON);
+  ut_ad(src->m_rel_pos == BTR_PCUR_ON);
+  ut_ad(m_btr_cur.index == src->m_btr_cur.index);
+  ut_ad(m_old_n_fields == src->m_old_n_fields);
+
+  m_btr_cur.page_cur.rec = src->m_btr_cur.page_cur.rec;
+  m_btr_cur.page_cur.block = src->m_btr_cur.page_cur.block;
+  m_block_when_stored = src->m_block_when_stored;
+  m_modify_clock = src->m_modify_clock;
 }
 
 bool btr_pcur_t::restore_position(ulint latch_mode, mtr_t *mtr,
@@ -304,10 +336,7 @@ bool btr_pcur_t::restore_position(ulint latch_mode, mtr_t *mtr,
     since the cursor can now be on a different page!
     But we can retain the value of old_rec */
     auto block = get_block();
-    m_block_when_stored.store(block);
-
-    m_modify_clock = block->get_modify_clock(
-        IF_DEBUG(fsp_is_system_temporary(block->page.id.space())));
+    store_block_hint(block);
 
     m_old_stored = true;
 
