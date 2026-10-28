@@ -31,6 +31,7 @@
 #include <string.h>
 #include <time.h>
 #include <algorithm>
+#include <string_view>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -5479,23 +5480,6 @@ end:
   return error;
 }
 
-namespace {
-
-struct schema_hash {
-  size_t operator()(const Table_ref *table) const {
-    return std::hash<std::string>()(std::string(table->db, table->db_length));
-  }
-};
-
-struct schema_key_equal {
-  bool operator()(const Table_ref *a, const Table_ref *b) const {
-    return a->db_length == b->db_length &&
-           memcmp(a->db, b->db, a->db_length) == 0;
-  }
-};
-
-}  // namespace
-
 /**
   Run the server hook called "before_dml". This is a hook originated from
   replication that allow server plugins to execute code before any DML
@@ -5718,8 +5702,8 @@ bool lock_table_names(THD *thd, Table_ref *tables_start, Table_ref *tables_end,
   Table_ref *table;
   MDL_request global_request;
   MDL_request backup_lock_request;
-  malloc_unordered_set<Table_ref *, schema_hash, schema_key_equal> schema_set(
-      PSI_INSTRUMENT_ME);
+  // Schema names belong to the table references and outlive lock acquisition.
+  Prealloced_array<std::string_view, 8> schema_set(PSI_INSTRUMENT_ME);
   bool need_global_read_lock_protection = false;
   bool acquire_backup_lock = false;
   MDL_request percona_backup_request;
@@ -5773,7 +5757,11 @@ bool lock_table_names(THD *thd, Table_ref *tables_start, Table_ref *tables_end,
       }
 
       if (!(flags & MYSQL_OPEN_SKIP_SCOPED_MDL_LOCK)) {
-        schema_set.insert(table);
+        const std::string_view schema(table->db, table->db_length);
+        if (std::find(schema_set.begin(), schema_set.end(), schema) ==
+                schema_set.end() &&
+            schema_set.push_back(schema))
+          return true;
       }
       need_global_read_lock_protection = true;
     }
@@ -5788,10 +5776,10 @@ bool lock_table_names(THD *thd, Table_ref *tables_start, Table_ref *tables_end,
       Scoped locks: Take intention exclusive locks on all involved
       schemas.
     */
-    for (const Table_ref *table_l : schema_set) {
+    for (std::string_view schema : schema_set) {
       MDL_request *schema_request = new (thd->mem_root) MDL_request;
       if (schema_request == nullptr) return true;
-      MDL_REQUEST_INIT(schema_request, MDL_key::SCHEMA, table_l->db, "",
+      MDL_REQUEST_INIT(schema_request, MDL_key::SCHEMA, schema.data(), "",
                        MDL_INTENTION_EXCLUSIVE, MDL_TRANSACTION);
       mdl_requests.push_front(schema_request);
       if (schema_reqs) schema_reqs->push_back(schema_request);
@@ -5838,8 +5826,8 @@ bool lock_table_names(THD *thd, Table_ref *tables_start, Table_ref *tables_end,
     return true;
 
   // Check schema read only for all schemas.
-  for (const Table_ref *table_l : schema_set)
-    if (check_schema_readonly(thd, table_l->db)) return true;
+  for (std::string_view schema : schema_set)
+    if (check_schema_readonly(thd, schema.data())) return true;
 
   /*
     Phase 4: Lock tablespace names. This cannot be done as part
