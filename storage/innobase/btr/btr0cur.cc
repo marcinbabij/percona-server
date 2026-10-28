@@ -3702,7 +3702,11 @@ dberr_t btr_cur_optimistic_update(ulint flags, btr_cur_t *cursor,
     max_ins_size = page_get_max_insert_size_after_reorganize(page, 1);
   }
 
-  if (!(((max_size >= BTR_CUR_PAGE_REORGANIZE_LIMIT) &&
+  /* On an uncompressed page btr_cur_pessimistic_update() would delete the
+  record and call btr_cur_insert_if_possible() as well, which reorganizes
+  the page and succeeds whenever the record fits, however little space is
+  left; retrying with the index tree latched would only add a descent. */
+  if (!(((page_zip == nullptr || max_size >= BTR_CUR_PAGE_REORGANIZE_LIMIT) &&
          (max_size >= new_rec_size)) ||
         (page_get_n_recs(page) <= 1))) {
     /* We may need to update the IBUF_BITMAP_FREE
