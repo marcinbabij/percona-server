@@ -805,6 +805,11 @@ constexpr const char *STORE_KEY_CONST_NAME = "const";
 bool check_privileges_for_join(THD *thd, mem_root_deque<Table_ref *> *tables);
 
 /// Check privileges for all columns referenced from an expression list
+/**
+  Whether table-level privileges of every table in the statement already
+  include @p want, so that per-column privilege checks cannot fail.
+*/
+bool table_privileges_cover_columns(THD *thd, Access_bitmask want);
 bool check_privileges_for_list(THD *thd, const mem_root_deque<Item *> &items,
                                Access_bitmask privileges);
 
