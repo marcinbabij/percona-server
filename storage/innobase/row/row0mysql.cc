@@ -2828,6 +2828,7 @@ static dberr_t row_update_for_mysql_using_upd_graph(const byte *mysql_rec,
   }
 
   ut_a(node->pcur->m_rel_pos == BTR_PCUR_ON);
+  node->pcur_refreshed = false;
 
   /* MySQL seems to call rnd_pos before updating each row it
   has cached: we can get the correct cursor position from
@@ -2884,6 +2885,12 @@ run_again:
   }
 
   que_thr_stop_for_mysql_no_error(thr, trx);
+
+  /* If the update moved the clustered index record within its page, let
+  the scanning cursor restore its position without a search. */
+  if (node->pcur_refreshed && prebuilt->pcur->m_btr_cur.index == clust_index) {
+    prebuilt->pcur->copy_refreshed_position(node->pcur);
+  }
 
   if (dict_table_has_fts_index(table) &&
       trx->fts_next_doc_id != UINT64_UNDEFINED) {

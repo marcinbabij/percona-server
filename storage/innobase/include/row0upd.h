@@ -773,6 +773,11 @@ struct upd_node_t {
   records to update already sets an x-lock on
   the clustered record; note that it must always
   set at least an s-lock */
+
+  /** true if row_upd_clust_rec() refreshed the stored position of pcur
+  after updating the record in its page; see
+  btr_pcur_t::refresh_stored_block() */
+  bool pcur_refreshed;
   ulint cmpl_info; /* information extracted during query
                  compilation; speeds up execution:
                  UPD_NODE_NO_ORD_CHANGE and

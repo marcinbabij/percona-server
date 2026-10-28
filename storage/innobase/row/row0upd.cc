@@ -2843,6 +2843,15 @@ void upd_t::append(const upd_field_t &field) {
   }
 
   if (err == DB_SUCCESS) {
+    if (node->in_mysql_interface) {
+      /* An update that changed the record size deleted and inserted it
+      again, which invalidates the stored position of the cursor scanning
+      the rows to update. The ordering fields did not change: store the
+      block and its modify clock while the page is latched, so that
+      row_update_for_mysql_using_upd_graph() can pass the position on. */
+      pcur->refresh_stored_block(mtr);
+      node->pcur_refreshed = true;
+    }
     goto success;
   }
 
