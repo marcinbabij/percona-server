@@ -5700,13 +5700,10 @@ bool lock_table_names(THD *thd, Table_ref *tables_start, Table_ref *tables_end,
                       Prealloced_array<MDL_request *, 1> *schema_reqs) {
   MDL_request_list mdl_requests;
   Table_ref *table;
-  MDL_request global_request;
-  MDL_request backup_lock_request;
   // Schema names belong to the table references and outlive lock acquisition.
   Prealloced_array<std::string_view, 8> schema_set(PSI_INSTRUMENT_ME);
   bool need_global_read_lock_protection = false;
   bool acquire_backup_lock = false;
-  MDL_request percona_backup_request;
 
   /*
     This function is not supposed to be used under LOCK TABLES normally.
@@ -5769,6 +5766,12 @@ bool lock_table_names(THD *thd, Table_ref *tables_start, Table_ref *tables_end,
     mdl_requests.push_front(&table->mdl_request);
   }
 
+  // CREATE and ALTER may name a partition tablespace even with no table locks.
+  if (mdl_requests.is_empty() && thd->lex->sql_command != SQLCOM_CREATE_TABLE &&
+      thd->lex->sql_command != SQLCOM_ALTER_TABLE)
+    return false;
+
+  MDL_request global_request, backup_lock_request, percona_backup_request;
   // Phase 2: Iterate over the schema set, add an IX lock for each
   //          schema name.
   if (!(flags & MYSQL_OPEN_SKIP_SCOPED_MDL_LOCK) && !mdl_requests.is_empty()) {
