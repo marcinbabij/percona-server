@@ -652,8 +652,48 @@ int cmp_dtuple_rec_with_match_low(const dtuple_t *dtuple, const rec_t *rec,
     *matched_fields = 0;
   }
 
-  /* Compare fields in a loop. */
-  for (auto i = *matched_fields; i < n_cmp; ++i) {
+  ulint i = *matched_fields;
+
+  /* The leading ascending NOT NULL integer fields of the index are the first
+  bytes of the record: compare them without the offsets and the field
+  definitions. Big-endian integers, signed ones with the sign bit flipped,
+  compare as unsigned numbers. */
+  const ulint n_int = std::min<ulint>(index->rec_cache.n_int_key_fields, n_cmp);
+  const uint8_t *const int_offs = index->rec_cache.int_key_offs;
+
+  for (; i < n_int; ++i) {
+    const dfield_t *dtuple_field = dtuple_get_nth_field(dtuple, i);
+    const ulint len = dfield_get_len(dtuple_field);
+
+    if (len != ulint{int_offs[i + 1]} - int_offs[i] ||
+        dfield_get_type(dtuple_field)->mtype != DATA_INT) {
+      break;
+    }
+
+    const auto dtuple_b_ptr =
+        static_cast<const byte *>(dfield_get_data(dtuple_field));
+    const byte *rec_b_ptr = rec + int_offs[i];
+
+#ifdef UNIV_DEBUG
+    ulint rec_f_len;
+    ut_ad(rec_get_nth_field(index, rec, offsets, i, &rec_f_len) == rec_b_ptr);
+    ut_ad(rec_f_len == len);
+    ut_ad(!dfield_is_multi_value(dtuple_field));
+#endif /* UNIV_DEBUG */
+
+    const uint64_t a = len == 4 ? mach_read_from_4(dtuple_b_ptr)
+                                : mach_read_from_8(dtuple_b_ptr);
+    const uint64_t b =
+        len == 4 ? mach_read_from_4(rec_b_ptr) : mach_read_from_8(rec_b_ptr);
+
+    if (a != b) {
+      *matched_fields = i;
+      return a < b ? -1 : 1;
+    }
+  }
+
+  /* Compare the other fields in a loop. */
+  for (; i < n_cmp; ++i) {
     const auto dtuple_field = dtuple_get_nth_field(dtuple, i);
 
     const auto dtuple_b_ptr =

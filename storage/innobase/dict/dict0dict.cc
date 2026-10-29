@@ -2533,6 +2533,32 @@ static void dict_index_build_rec_layout(dict_index_t *index) {
   }
 
   index->rec_cache.layout = layout;
+
+  /* The leading integer fields for cmp_dtuple_rec_with_match_low(). */
+  if (dict_index_is_ibuf(index) || dict_index_is_spatial(index) ||
+      index->is_multi_value()) {
+    return;
+  }
+
+  size_t n_int = 0;
+  uint8_t offs = 0;
+  index->rec_cache.int_key_offs[0] = 0;
+
+  while (n_int < std::min<size_t>(n_fields, REC_INT_KEY_MAX_FIELDS)) {
+    const dict_field_t *field = index->get_field(n_int);
+    const dict_col_t *col = field->col;
+
+    if (col->mtype != DATA_INT || !(col->prtype & DATA_NOT_NULL) ||
+        col->is_virtual() || !field->is_ascending || field->prefix_len != 0 ||
+        (field->fixed_len != 4 && field->fixed_len != 8)) {
+      break;
+    }
+
+    offs += field->fixed_len;
+    index->rec_cache.int_key_offs[++n_int] = offs;
+  }
+
+  index->rec_cache.n_int_key_fields = static_cast<uint8_t>(n_int);
 }
 
 /** Adds an index to the dictionary cache, with possible indexing newly
