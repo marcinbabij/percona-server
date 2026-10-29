@@ -22,6 +22,7 @@
 // Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
 
 #include <string>
+#include <string_view>
 #include <tuple>
 
 class Engine_combination_tracker {
@@ -39,9 +40,9 @@ class Engine_combination_tracker {
   /// @retval true if engine is not compatible
   /// @retval false if engine is compatible
 
-  bool check_engine(const std::string &engine_name,
-                    const std::string &database_name,
-                    const std::string &table_name,
+  bool check_engine(std::string_view engine_name,
+                    std::string_view database_name,
+                    std::string_view table_name,
                     std::string &prev_engine_name,
                     std::string &prev_database_name,
                     std::string &prev_table_name);

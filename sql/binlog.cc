@@ -8992,9 +8992,9 @@ void THD ::check_and_emit_warning_for_non_composable_engines(
       continue;
     }
     handlerton *engine = table->table->file->ht;
-    std::string engine_name(ha_resolve_storage_engine_name(engine));
-    std::string database_name(table->db);
-    std::string table_name(table->table_name);
+    const char *engine_name = ha_resolve_storage_engine_name(engine);
+    const char *database_name = table->db;
+    const char *table_name = table->table_name;
     std::string prev_engine_name, prev_database_name, prev_table_name;
     if (get_transaction()->tracker.check_engine(
             engine_name, database_name, table_name, prev_engine_name,
@@ -9005,8 +9005,8 @@ void THD ::check_and_emit_warning_for_non_composable_engines(
             this, Sql_condition::SL_WARNING,
             ER_DEPRECATE_NON_COMPOSABLE_MULTIPLE_ENGINE,
             ER_THD(this, ER_DEPRECATE_NON_COMPOSABLE_MULTIPLE_ENGINE),
-            engine_name.c_str(), prev_engine_name.c_str(), engine_name.c_str(),
-            database_name.c_str(), table_name.c_str(), prev_engine_name.c_str(),
+            engine_name, prev_engine_name.c_str(), engine_name,
+            database_name, table_name, prev_engine_name.c_str(),
             prev_database_name.c_str(), prev_table_name.c_str());
       }
       // Logging the warning to the error log after a certain period of time
@@ -9016,8 +9016,8 @@ void THD ::check_and_emit_warning_for_non_composable_engines(
           mixed_non_transactional_engine_warning_period) {
         // log the warning to the error log
         LogErr(WARNING_LEVEL, ER_LOG_DEPRECATE_NON_COMPOSABLE_MULTIPLE_ENGINE,
-               engine_name.c_str(), prev_engine_name.c_str(),
-               engine_name.c_str(), database_name.c_str(), table_name.c_str(),
+               engine_name, prev_engine_name.c_str(),
+               engine_name, database_name, table_name,
                prev_engine_name.c_str(), prev_database_name.c_str(),
                prev_table_name.c_str());
         last_mixed_non_transactional_engine_warning = now_time;
