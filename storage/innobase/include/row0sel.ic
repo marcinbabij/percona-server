@@ -181,6 +181,31 @@ ALWAYS_INLINE void row_sel_field_store_in_mysql_format_func(
       /* Convert integer data from Innobase to a little-endian
       format, sign bit restored to normal */
 
+      if (len == 4) {
+        uint32_t v = mach_read_from_4(data);
+        if (!templ->is_unsigned) {
+          v ^= 0x80000000U;
+        }
+        dest[0] = static_cast<byte>(v);
+        dest[1] = static_cast<byte>(v >> 8);
+        dest[2] = static_cast<byte>(v >> 16);
+        dest[3] = static_cast<byte>(v >> 24);
+        ut_ad(mysql_col_len == len);
+        break;
+      }
+
+      if (len == 8) {
+        uint64_t v = mach_read_from_8(data);
+        if (!templ->is_unsigned) {
+          v ^= uint64_t{1} << 63;
+        }
+        for (size_t i = 0; i < 8; i++) {
+          dest[i] = static_cast<byte>(v >> (8 * i));
+        }
+        ut_ad(mysql_col_len == len);
+        break;
+      }
+
       ptr = dest + len;
 
       for (;;) {

@@ -2818,6 +2818,53 @@ bool row_sel_store_mysql_rec(byte *mysql_rec, row_prebuilt_t *prebuilt,
     ut_ad(rec_index->get_field(field_no)->prefix_len == 0 ||
           templ->rec_field_is_prefix);
 
+    /* The common case of row_sel_store_mysql_field(): a field stored in the
+    record, located directly in the offsets array. */
+    if (!clust_templ_for_sec && !rec_index->has_row_versions() &&
+        !DATA_LARGE_MTYPE(templ->type) && !DATA_GEOMETRY_MTYPE(templ->type)) {
+      const ulint end = rec_offs_base(offsets)[1 + field_no];
+
+      if (!(end & (REC_OFFS_EXTERNAL | REC_OFFS_DEFAULT | REC_OFFS_DROP))) {
+        const ulint start =
+            field_no == 0 ? 0
+                          : rec_offs_base(offsets)[field_no] & REC_OFFS_MASK;
+        const ulint len = (end & REC_OFFS_SQL_NULL)
+                              ? UNIV_SQL_NULL
+                              : (end & REC_OFFS_MASK) - start;
+
+#ifdef UNIV_DEBUG
+        ulint check_len;
+        const byte *check_data = rec_get_nth_field_instant(
+            rec, offsets, field_no, rec_index, &check_len);
+        ut_ad(check_len == len);
+        ut_ad(len == UNIV_SQL_NULL || check_data == rec + start);
+#endif /* UNIV_DEBUG */
+
+        if (len == UNIV_SQL_NULL) {
+          /* MySQL assumes that the field for an SQL
+          NULL value is set to the default value. */
+          ut_ad(templ->mysql_null_bit_mask);
+          mysql_rec[templ->mysql_null_byte_offset] |=
+              (byte)templ->mysql_null_bit_mask;
+          memcpy(mysql_rec + templ->mysql_col_offset,
+                 (const byte *)prebuilt->default_rec + templ->mysql_col_offset,
+                 templ->mysql_col_len);
+          continue;
+        }
+
+        row_sel_field_store_in_mysql_format(
+            mysql_rec + templ->mysql_col_offset, templ, rec_index, field_no,
+            rec + start, len, &prebuilt->blob_heap, ULINT_UNDEFINED);
+
+        if (templ->mysql_null_bit_mask) {
+          /* It is a nullable column with a non-NULL value */
+          mysql_rec[templ->mysql_null_byte_offset] &=
+              ~(byte)templ->mysql_null_bit_mask;
+        }
+        continue;
+      }
+    }
+
     if (clust_templ_for_sec) {
       std::vector<const dict_col_t *>::iterator it;
       const dict_field_t *field = rec_index->get_field(field_no);
