@@ -675,9 +675,17 @@ int cmp_dtuple_rec_with_match_low(const dtuple_t *dtuple, const rec_t *rec,
 
     int ret{};
 
-    if (dfield_is_multi_value(dtuple_field) &&
-        (dtuple_f_len == UNIV_MULTI_VALUE_ARRAY_MARKER ||
-         dtuple_f_len == UNIV_NO_INDEX_VALUE)) {
+    /* A multi-value field of these lengths holds one parsed value, which
+    cmp_data() would compare the same way. */
+    if (type->mtype == DATA_INT && dtuple_f_len == rec_f_len &&
+        (dtuple_f_len == 4 || dtuple_f_len == 8)) {
+      ret = cmp_integer_bytes(dtuple_b_ptr, rec_b_ptr, dtuple_f_len);
+      if (!dict_index_is_ibuf(index) && !index->get_field(i)->is_ascending) {
+        ret = -ret;
+      }
+    } else if (dfield_is_multi_value(dtuple_field) &&
+               (dtuple_f_len == UNIV_MULTI_VALUE_ARRAY_MARKER ||
+                dtuple_f_len == UNIV_NO_INDEX_VALUE)) {
       /* If it's the value parsed from the array, or NULL, then
       the calculation can be done in a normal way in the else branch */
       ut_ad(index->is_multi_value());
