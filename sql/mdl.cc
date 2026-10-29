@@ -3417,8 +3417,6 @@ bool MDL_context::acquire_lock(MDL_request *mdl_request,
   MDL_ticket *ticket = nullptr;
   struct timespec abs_timeout;
   MDL_wait::enum_wait_status wait_status;
-  /* Do some work outside the critical section. */
-  set_timespec(&abs_timeout, lock_wait_timeout);
 
   if (try_acquire_lock_impl(mdl_request, &ticket)) return true;
 
@@ -3452,6 +3450,12 @@ bool MDL_context::acquire_lock(MDL_request *mdl_request,
   if (lock->needs_notification(ticket)) lock->notify_conflicting_locks(this);
 
   mysql_prlock_unlock(&lock->m_rwlock);
+
+  /*
+    Compute the deadline only when waiting: almost every request is granted
+    without waiting above, and reading the clock would be wasted.
+  */
+  set_timespec(&abs_timeout, lock_wait_timeout);
 
 #ifdef HAVE_PSI_METADATA_INTERFACE
   PSI_metadata_locker_state state;
