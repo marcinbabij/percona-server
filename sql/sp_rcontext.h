@@ -90,12 +90,16 @@ class sp_rcontext {
   /// @param var_table        table of the variables made by create_var_table()
   ///                         to use instead of creating one, or nullptr; the
   ///                         caller keeps owning it.
+  /// @param var_items        Item_field of each field of var_table to use
+  ///                         instead of creating them, or nullptr; the caller
+  ///                         keeps owning them.
   ///
   /// @return valid sp_rcontext object or NULL in case of OOM-error.
   static sp_rcontext *create(THD *thd, const sp_pcontext *root_parsing_ctx,
                              Field *return_value_fld,
                              bool with_variables = true,
-                             TABLE *var_table = nullptr);
+                             TABLE *var_table = nullptr,
+                             Item *const *var_items = nullptr);
 
   /// Create the table that stores the variables of a stored program.
   ///
@@ -355,11 +359,12 @@ class sp_rcontext {
   /// Create and initialize an Item-adapter (Item_field) for each SP-var field.
   ///
   /// param thd Thread handle.
+  /// param var_items items to use instead of creating them, or nullptr.
   ///
   /// @return error flag.
   /// @retval false on success.
   /// @retval true on error.
-  bool init_var_items(THD *thd);
+  bool init_var_items(THD *thd, Item *const *var_items);
 
   /// Create an instance of appropriate Item_cache class depending on the
   /// specified type in the callers arena.

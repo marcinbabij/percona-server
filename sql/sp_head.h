@@ -510,8 +510,22 @@ class sp_head {
   */
   TABLE *m_var_table{nullptr};
 
+  /**
+    Item_field of each field of m_var_table, created with it. They are not in
+    the item list of any statement, so they live as long as this instance.
+  */
+  Item **m_var_items{nullptr};
+
   /// true while an execution of this instance uses m_var_table
   bool m_var_table_in_use{false};
+
+  /**
+    Create m_var_items for m_var_table. On error m_var_items stays nullptr and
+    every execution creates its items.
+
+    @param thd  Thread handle; the items are allocated on its current mem_root.
+  */
+  void create_var_items(THD *thd);
 
   /**
     Pointer to the last element in the list of instances of the SP.

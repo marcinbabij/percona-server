@@ -1929,6 +1929,11 @@ sp_head::~sp_head() {
   }
 
   assert(!m_var_table_in_use);
+  if (m_var_items != nullptr) {
+    // m_root_parsing_ctx is destroyed already; the table has a field per item.
+    for (uint idx = 0; idx < m_var_table->s->fields; idx++)
+      m_var_items[idx]->delete_self();
+  }
   if (m_var_table != nullptr) {
     free_blobs(m_var_table);
     ::destroy_at(m_var_table);
@@ -2977,6 +2982,31 @@ err_with_cleanup:
   return err_status;
 }
 
+void sp_head::create_var_items(THD *thd) {
+  const uint num_vars = m_root_parsing_ctx->max_var_index();
+  Item **items = static_cast<Item **>(thd->alloc(num_vars * sizeof(Item *)));
+  if (items == nullptr) return;
+
+  /*
+    An Item adds itself to the item list of the current statement, which
+    destroys it at its end. Take the new items out of that list: they belong
+    to this instance, see ~sp_head().
+  */
+  Item *const statement_items = thd->item_list();
+  uint created = 0;
+  for (; created < num_vars; created++) {
+    items[created] = new Item_field(m_var_table->field[created]);
+    if (items[created] == nullptr) break;
+  }
+  thd->set_item_list(statement_items);
+
+  if (created < num_vars) {
+    for (uint i = 0; i < created; i++) items[i]->delete_self();
+    return;
+  }
+  m_var_items = items;
+}
+
 bool sp_head::execute_procedure(THD *thd, mem_root_deque<Item *> *args) {
   bool err_status = false;
   uint params = m_root_parsing_ctx->context_var_count();
@@ -3038,13 +3068,15 @@ bool sp_head::execute_procedure(THD *thd, mem_root_deque<Item *> *args) {
                                         &m_var_table)) {
         m_var_table = nullptr;
       }
+      if (m_var_table != nullptr) create_var_items(thd);
     }
     var_table = m_var_table;
     m_var_table_in_use = var_table != nullptr;
   }
 
   sp_rcontext *proc_runtime_ctx =
-      sp_rcontext::create(thd, m_root_parsing_ctx, nullptr, true, var_table);
+      sp_rcontext::create(thd, m_root_parsing_ctx, nullptr, true, var_table,
+                          var_table != nullptr ? m_var_items : nullptr);
 
   if (proc_runtime_ctx == nullptr) {
     if (var_table != nullptr) m_var_table_in_use = false;
