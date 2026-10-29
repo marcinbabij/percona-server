@@ -81,14 +81,14 @@ sp_rcontext::~sp_rcontext() {
 
 sp_rcontext *sp_rcontext::create(THD *thd, const sp_pcontext *root_parsing_ctx,
                                  Field *return_value_fld, bool with_variables,
-                                 TABLE *var_table) {
+                                 TABLE *var_table, Item *const *var_items) {
   sp_rcontext *ctx = new (thd->mem_root)
       sp_rcontext(root_parsing_ctx, return_value_fld, thd->in_sub_stmt);
 
   if (ctx == nullptr || !with_variables) return ctx;
 
   if (ctx->alloc_arrays(thd) || ctx->init_var_table(thd, var_table) ||
-      ctx->init_var_items(thd)) {
+      ctx->init_var_items(thd, var_items)) {
     ::destroy_at(ctx);
     return nullptr;
   }
@@ -145,14 +145,20 @@ bool sp_rcontext::init_var_table(THD *thd, TABLE *var_table) {
   return create_var_table(thd, m_root_parsing_ctx, &m_var_table);
 }
 
-bool sp_rcontext::init_var_items(THD *thd) {
+bool sp_rcontext::init_var_items(THD *thd, Item *const *var_items) {
   const uint num_vars = m_root_parsing_ctx->max_var_index();
 
-  m_var_items.reset(static_cast<Item **>(thd->alloc(num_vars * sizeof(Item *))),
-                    num_vars);
+  // A statement may replace a pointer, so even cached items need a local array.
+  if (var_items != nullptr) {
+    assert(m_var_table != nullptr && !m_var_table_owned);
+    m_var_items.reset(static_cast<Item **>(
+                          thd->memdup(var_items, num_vars * sizeof(Item *))),
+                      num_vars);
+    return m_var_items.array() == nullptr;
+  }
 
+  m_var_items.reset(thd->mem_root->ArrayAlloc<Item *>(num_vars), num_vars);
   if (!m_var_items.array()) return true;
-
   for (uint idx = 0; idx < num_vars; ++idx) {
     if (!(m_var_items[idx] = new Item_field(m_var_table->field[idx])))
       return true;
