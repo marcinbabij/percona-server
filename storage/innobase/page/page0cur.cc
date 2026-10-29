@@ -482,6 +482,73 @@ void page_cur_search_with_match(const buf_block_t *block,
                            &heap);
   };
 
+  /* When all the fields to compare are leading NOT NULL integer fields of the
+  index at fixed positions (rec_cache_t::n_int_key_fields), decode them once
+  and compare the records without their offsets, as
+  cmp_dtuple_rec_with_match_low() compares such fields. */
+  const ulint n_cmp = dtuple_get_n_fields_cmp(tuple);
+  const uint8_t *const int_offs = index->rec_cache.int_key_offs;
+  uint64_t int_key[REC_INT_KEY_MAX_FIELDS]{};
+  bool int_search = n_cmp > 0 && n_cmp <= index->rec_cache.n_int_key_fields &&
+                    !(dtuple_get_info_bits(tuple) & REC_INFO_MIN_REC_FLAG) &&
+                    low_matched_fields <= n_cmp && up_matched_fields <= n_cmp;
+
+  for (ulint i = 0; int_search && i < n_cmp; ++i) {
+    const dfield_t *field = dtuple_get_nth_field(tuple, i);
+    const ulint len = dfield_get_len(field);
+
+    if (len != ulint{int_offs[i + 1]} - int_offs[i] ||
+        dfield_get_type(field)->mtype != DATA_INT) {
+      int_search = false;
+      break;
+    }
+
+    ut_ad(!dfield_is_multi_value(field));
+    const auto data = static_cast<const byte *>(dfield_get_data(field));
+    int_key[i] = len == 4 ? mach_read_from_4(data) : mach_read_from_8(data);
+  }
+
+  auto int_compare = [&](const rec_t *rec, ulint *matched_fields) {
+    /* The leftmost node pointer is smaller than any search key. */
+    if (*matched_fields == 0 &&
+        (rec_get_info_bits(rec, true) & REC_INFO_MIN_REC_FLAG)) {
+      return 1;
+    }
+
+    for (ulint i = *matched_fields; i < n_cmp; ++i) {
+      const byte *const field = rec + int_offs[i];
+      const uint64_t value = int_offs[i + 1] - int_offs[i] == 4
+                                 ? mach_read_from_4(field)
+                                 : mach_read_from_8(field);
+      if (int_key[i] != value) {
+        *matched_fields = i;
+        return int_key[i] < value ? -1 : 1;
+      }
+    }
+
+    *matched_fields = n_cmp;
+    return 0;
+  };
+
+  auto compare_mid_rec = [&](ulint *matched_fields) {
+    if (int_search) {
+#ifdef UNIV_DEBUG
+      ulint expected_matched_fields = *matched_fields;
+      const int expected = tuple->compare(mid_rec, index, get_mid_rec_offsets(),
+                                          &expected_matched_fields);
+      const int ret = int_compare(mid_rec, matched_fields);
+      ut_a((ret > 0) == (expected > 0) && (ret < 0) == (expected < 0));
+      ut_a(*matched_fields == expected_matched_fields);
+      return ret;
+#else
+      return int_compare(mid_rec, matched_fields);
+#endif /* UNIV_DEBUG */
+    }
+
+    return tuple->compare(mid_rec, index, get_mid_rec_offsets(),
+                          matched_fields);
+  };
+
   /* Perform binary search until the lower and upper limit directory
   slots come to the distance 1 of each other */
 
@@ -492,9 +559,7 @@ void page_cur_search_with_match(const buf_block_t *block,
 
     cur_matched_fields = std::min(low_matched_fields, up_matched_fields);
 
-    auto offsets = get_mid_rec_offsets();
-
-    cmp = tuple->compare(mid_rec, index, offsets, &cur_matched_fields);
+    cmp = compare_mid_rec(&cur_matched_fields);
 
     if (cmp > 0) {
     low_slot_match:
@@ -504,7 +569,7 @@ void page_cur_search_with_match(const buf_block_t *block,
     } else if (cmp) {
 #ifdef PAGE_CUR_LE_OR_EXTENDS
       if (mode == PAGE_CUR_LE_OR_EXTENDS &&
-          page_cur_rec_field_extends(tuple, mid_rec, offsets,
+          page_cur_rec_field_extends(tuple, mid_rec, get_mid_rec_offsets(),
                                      cur_matched_fields, index)) {
         goto low_slot_match;
       }
@@ -537,9 +602,7 @@ void page_cur_search_with_match(const buf_block_t *block,
 
     cur_matched_fields = std::min(low_matched_fields, up_matched_fields);
 
-    auto offsets = get_mid_rec_offsets();
-
-    cmp = tuple->compare(mid_rec, index, offsets, &cur_matched_fields);
+    cmp = compare_mid_rec(&cur_matched_fields);
 
     if (cmp > 0) {
     low_rec_match:
@@ -549,7 +612,7 @@ void page_cur_search_with_match(const buf_block_t *block,
     } else if (cmp) {
 #ifdef PAGE_CUR_LE_OR_EXTENDS
       if (mode == PAGE_CUR_LE_OR_EXTENDS &&
-          page_cur_rec_field_extends(tuple, mid_rec, offsets,
+          page_cur_rec_field_extends(tuple, mid_rec, get_mid_rec_offsets(),
                                      cur_matched_fields, index)) {
         goto low_rec_match;
       }
@@ -569,7 +632,7 @@ void page_cur_search_with_match(const buf_block_t *block,
 
         /* We got a match, but cur_matched_fields is
         0, it must have REC_INFO_MIN_REC_FLAG */
-        ulint rec_info = rec_get_info_bits(mid_rec, rec_offs_comp(offsets));
+        ulint rec_info = rec_get_info_bits(mid_rec, page_is_comp(page));
         ut_ad(rec_info & REC_INFO_MIN_REC_FLAG);
         ut_ad(btr_page_get_prev(page, &mtr) == FIL_NULL);
         mtr_commit(&mtr);
