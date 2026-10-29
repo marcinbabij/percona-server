@@ -7256,8 +7256,16 @@ bool Item_func_get_user_var::resolve_type(THD *thd) {
   }
   collation.set(DERIVATION_IMPLICIT);
 
-  // Refresh the variable entry during execution with proper binlogging.
-  var_entry = nullptr;
+  /*
+    Refresh the variable entry during execution with proper binlogging.
+    A regular statement is executed right after this, by the same session;
+    if it does not log the variable (see get_var_with_binlog()), the entry
+    found here can be used. cleanup() clears it at the end of the statement.
+  */
+  if (!thd->stmt_arena->is_regular() ||
+      is_update_query(thd->lex->sql_command) || thd->in_sub_stmt) {
+    var_entry = nullptr;
+  }
 
   return false;
 }
