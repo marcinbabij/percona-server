@@ -5,7 +5,7 @@ ggid varchar(32) binary DEFAULT '' NOT NULL,
 email varchar(64) DEFAULT '' NOT NULL,
 passwd varchar(32) binary DEFAULT '' NOT NULL,
 PRIMARY KEY (id),
-UNIQUE ggid (ggid)
+KEY ggid (ggid)
 ) ENGINE=innodb;
 Warnings:
 Warning	1681	Integer display width is deprecated and will be removed in a future release.

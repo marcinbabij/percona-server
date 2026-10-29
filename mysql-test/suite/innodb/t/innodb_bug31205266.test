@@ -15,13 +15,15 @@ SET @old_innodb_limit_optimistic_insert_debug = @@innodb_limit_optimistic_insert
 set debug_sync='reset';
 
 connection default;
+# The index on ggid is not unique: a search on a unique key returns the
+# row without reading ahead, so it does not reach the sync point.
 CREATE TABLE t1 (
   id int(11) NOT NULL auto_increment,
   ggid varchar(32) binary DEFAULT '' NOT NULL,
   email varchar(64) DEFAULT '' NOT NULL,
   passwd varchar(32) binary DEFAULT '' NOT NULL,
   PRIMARY KEY (id),
-  UNIQUE ggid (ggid)
+  KEY ggid (ggid)
 ) ENGINE=innodb;
 
 SET GLOBAL innodb_limit_optimistic_insert_debug = 2;
