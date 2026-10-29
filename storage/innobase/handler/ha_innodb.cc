@@ -7140,8 +7140,8 @@ ulong ha_innobase::index_flags(uint key, uint, bool) const {
   /* TODO: Remove these code once the recursiveely access issue which
   caused by ICP fixed. */
   const char *dbname = table_share->db.str;
-  if (dbname && strstr(dbname, dict_sys_t::s_dd_space_name) != nullptr &&
-      strlen(dbname) == 5) {
+  if (dbname && strlen(dbname) == 5 &&
+      strstr(dbname, dict_sys_t::s_dd_space_name) != nullptr) {
     flags = HA_READ_NEXT | HA_READ_PREV | HA_READ_ORDER | HA_READ_RANGE |
             HA_KEYREAD_ONLY;
   }
