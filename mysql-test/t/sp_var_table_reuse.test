@@ -1,0 +1,21 @@
+--echo #
+--echo # A procedure variable whose DECLARE fails before evaluating its default
+--echo # reads NULL, also when an earlier CALL left a value in the reused
+--echo # table of variables.
+--echo #
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (5);
+DELIMITER |;
+CREATE PROCEDURE p()
+BEGIN
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
+  BEGIN
+    DECLARE x INT DEFAULT (SELECT a FROM t1);
+    SELECT x;
+  END;
+END|
+DELIMITER ;|
+CALL p();
+DROP TABLE t1;
+CALL p();
+DROP PROCEDURE p;

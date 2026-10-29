@@ -1,0 +1,23 @@
+#
+# A procedure variable whose DECLARE fails before evaluating its default
+# reads NULL, also when an earlier CALL left a value in the reused
+# table of variables.
+#
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (5);
+CREATE PROCEDURE p()
+BEGIN
+DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
+BEGIN
+DECLARE x INT DEFAULT (SELECT a FROM t1);
+SELECT x;
+END;
+END|
+CALL p();
+x
+5
+DROP TABLE t1;
+CALL p();
+x
+NULL
+DROP PROCEDURE p;

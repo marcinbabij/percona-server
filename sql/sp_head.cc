@@ -1928,6 +1928,12 @@ sp_head::~sp_head() {
     thd->lex = lex;
   }
 
+  assert(!m_var_table_in_use);
+  if (m_var_table != nullptr) {
+    free_blobs(m_var_table);
+    ::destroy_at(m_var_table);
+  }
+
   sp_head::destroy(m_next_cached_sp);
 
   my_service<SERVICE_TYPE(external_program_execution)> service(
@@ -3016,8 +3022,34 @@ bool sp_head::execute_procedure(THD *thd, mem_root_deque<Item *> *args) {
     thd->sp_runtime_ctx->callers_arena = thd;
   }
 
+  /*
+    Use the table of variables of an earlier execution of this instance;
+    recursive calls execute other instances. Parameters are set from the
+    arguments below and every other variable by its DECLARE, unless the
+    DECLARE fails before evaluating its default (e.g. opening a table) and an
+    outer CONTINUE handler resumes: such a variable must read NULL.
+  */
+  TABLE *var_table = nullptr;
+  if (!m_var_table_in_use) {
+    if (m_var_table == nullptr) {
+      const Swap_mem_root_guard mem_root_guard(thd, &main_mem_root);
+      if (sp_rcontext::create_var_table(thd, m_root_parsing_ctx,
+                                        &m_var_table)) {
+        return true;
+      }
+    }
+    var_table = m_var_table;
+    m_var_table_in_use = var_table != nullptr;
+    // All variables NULL, as create_tmp_table_from_fields() leaves them.
+    if (var_table != nullptr)
+      memset(var_table->record[0], 0xff, var_table->s->null_bytes);
+  }
+
+  auto release_var_table = create_scope_guard([&] {
+    if (var_table != nullptr) m_var_table_in_use = false;
+  });
   sp_rcontext *proc_runtime_ctx =
-      sp_rcontext::create(thd, m_root_parsing_ctx, nullptr);
+      sp_rcontext::create(thd, m_root_parsing_ctx, nullptr, true, var_table);
 
   if (proc_runtime_ctx == nullptr) return true;
 
