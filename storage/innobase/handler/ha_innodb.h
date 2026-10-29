@@ -709,6 +709,9 @@ class ha_innobase : public handler {
   void template_key_store(bool whole_row, bool fetch_all_in_key,
                           bool fetch_primary_key_cols, bool icp);
 
+  /** Frees the templates kept in m_template_slots. */
+  void template_slots_free();
+
   /** Returns statistics information of the table to the MySQL interpreter, in
   various fields of the handle object.
   @param[in]    flag            what information is requested
@@ -858,7 +861,58 @@ class ha_innobase : public handler {
     used for a whole row */
     my_bitmap_map read_set[TEMPLATE_KEY_WORDS];
     my_bitmap_map write_set[TEMPLATE_KEY_WORDS];
-  } m_template_key;
+  };
+
+  /** Inputs of the current template in m_prebuilt */
+  Template_key m_template_key;
+
+  /** A template built before the current one, with the m_prebuilt fields
+  that build_template() sets */
+  struct Template_slot {
+    Template_key key;
+    mysql_row_templ_t *mysql_template{nullptr};
+    unsigned template_type{0};
+    unsigned n_template{0};
+    unsigned null_bitmap_len{0};
+    bool need_to_access_clustered{false};
+    bool templ_contains_blob{false};
+    bool templ_contains_fixed_point{false};
+    ulint mysql_prefix_len{0};
+    bool idx_cond{false};
+    ulint idx_cond_n_cols{0};
+  };
+
+  /** Number of templates kept besides the current one */
+  static constexpr size_t TEMPLATE_SLOTS = 3;
+
+  /** Templates of other inputs, for a handle that a few statements use
+  alternately */
+  Template_slot m_template_slots[TEMPLATE_SLOTS];
+
+  /** Slot to replace when all slots are used */
+  size_t m_template_slot_next{0};
+
+  /** Exchanges the current template with a kept one.
+  @param[in,out] slot  kept template */
+  void template_slot_swap(Template_slot &slot);
+
+  /** Checks whether the inputs of a template built by build_template() are
+  the current ones.
+  @param[in] key                    inputs of the template
+  @param[in] table                  MySQL table of the handle
+  @param[in] prebuilt               prebuilt struct of the handle
+  @param[in] active_index           active index of the handle
+  @param[in] whole_row              true if the whole row is fetched
+  @param[in] fetch_all_in_key       true if all columns in the key are fetched
+  @param[in] fetch_primary_key_cols true if the primary key columns are
+                                    fetched
+  @param[in] icp                    true if an index condition is pushed down
+  @return true if build_template() would build the same template */
+  static bool template_key_equal(const Template_key &key, const TABLE *table,
+                                 const row_prebuilt_t *prebuilt,
+                                 uint active_index, bool whole_row,
+                                 bool fetch_all_in_key,
+                                 bool fetch_primary_key_cols, bool icp);
 
   /** Get the table stats.
   @param[in]  flag       flag indicating which statistics to return
