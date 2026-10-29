@@ -5623,8 +5623,11 @@ rec_loop:
   by a page latch that was acquired when pcur was positioned.
   The latch will not be released until mtr_commit(&mtr). */
 
+  /* A unique search finds at most one row: prefetching would only read the
+  next record to find that it does not match. */
   if (record_buffer != nullptr ||
-      ((match_mode == ROW_SEL_EXACT ||
+      (!unique_search &&
+       (match_mode == ROW_SEL_EXACT ||
         prebuilt->n_rows_fetched >= MYSQL_FETCH_CACHE_THRESHOLD) &&
        prebuilt->can_prefetch_records())) {
     /* Inside an update, for example, we do not cache rows,
