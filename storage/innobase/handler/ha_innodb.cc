@@ -8462,6 +8462,8 @@ int ha_innobase::close() {
 
   free_share_and_nullify(&m_share);
 
+  template_slots_free();
+
   row_prebuilt_free(m_prebuilt, false);
 
   if (m_upd_buf != nullptr) {
@@ -9508,19 +9510,18 @@ void ha_innobase::build_template(bool whole_row) {
   template_key_store(whole_row, fetch_all_in_key, fetch_primary_key_cols, icp);
 }
 
-bool ha_innobase::template_key_matches(bool whole_row, bool fetch_all_in_key,
-                                       bool fetch_primary_key_cols, bool icp) {
-  const Template_key &key = m_template_key;
-
-  if (!key.valid || m_prebuilt->mysql_template == nullptr ||
-      m_prebuilt->template_type == ROW_MYSQL_NO_TEMPLATE ||
-      m_prebuilt->template_type == ROW_MYSQL_DUMMY_TEMPLATE ||
-      key.table != table || key.ib_table != m_prebuilt->table ||
-      key.index != m_prebuilt->index ||
-      key.whole_row != whole_row || key.fetch_all_in_key != fetch_all_in_key ||
+bool ha_innobase::template_key_equal(const Template_key &key,
+                                     const TABLE *table,
+                                     const row_prebuilt_t *prebuilt,
+                                     uint active_index, bool whole_row,
+                                     bool fetch_all_in_key,
+                                     bool fetch_primary_key_cols, bool icp) {
+  if (!key.valid || key.table != table || key.ib_table != prebuilt->table ||
+      key.index != prebuilt->index || key.whole_row != whole_row ||
+      key.fetch_all_in_key != fetch_all_in_key ||
       key.fetch_primary_key_cols != fetch_primary_key_cols ||
-      key.read_just_key != (m_prebuilt->read_just_key != 0) ||
-      key.icp != icp || (icp && key.active_index != active_index)) {
+      key.read_just_key != (prebuilt->read_just_key != 0) || key.icp != icp ||
+      (icp && key.active_index != active_index)) {
     return false;
   }
 
@@ -9533,6 +9534,99 @@ bool ha_innobase::template_key_matches(bool whole_row, bool fetch_all_in_key,
         memcmp(key.write_set, table->write_set->bitmap, n_bytes) != 0) {
       return false;
     }
+  }
+
+  return true;
+}
+
+void ha_innobase::template_slot_swap(Template_slot &slot) {
+  std::swap(m_template_key, slot.key);
+  std::swap(m_prebuilt->mysql_template, slot.mysql_template);
+
+  const Template_slot current{
+      {}, nullptr, m_prebuilt->template_type, m_prebuilt->n_template,
+      m_prebuilt->null_bitmap_len, m_prebuilt->need_to_access_clustered != 0,
+      m_prebuilt->templ_contains_blob != 0,
+      m_prebuilt->templ_contains_fixed_point != 0,
+      m_prebuilt->mysql_prefix_len, m_prebuilt->idx_cond,
+      m_prebuilt->idx_cond_n_cols};
+
+  m_prebuilt->template_type = slot.template_type;
+  m_prebuilt->n_template = slot.n_template;
+  m_prebuilt->null_bitmap_len = slot.null_bitmap_len;
+  m_prebuilt->need_to_access_clustered = slot.need_to_access_clustered;
+  m_prebuilt->templ_contains_blob = slot.templ_contains_blob;
+  m_prebuilt->templ_contains_fixed_point = slot.templ_contains_fixed_point;
+  m_prebuilt->mysql_prefix_len = slot.mysql_prefix_len;
+  m_prebuilt->idx_cond = slot.idx_cond;
+  m_prebuilt->idx_cond_n_cols = slot.idx_cond_n_cols;
+
+  slot.template_type = current.template_type;
+  slot.n_template = current.n_template;
+  slot.null_bitmap_len = current.null_bitmap_len;
+  slot.need_to_access_clustered = current.need_to_access_clustered;
+  slot.templ_contains_blob = current.templ_contains_blob;
+  slot.templ_contains_fixed_point = current.templ_contains_fixed_point;
+  slot.mysql_prefix_len = current.mysql_prefix_len;
+  slot.idx_cond = current.idx_cond;
+  slot.idx_cond_n_cols = current.idx_cond_n_cols;
+}
+
+void ha_innobase::template_slots_free() {
+  for (auto &slot : m_template_slots) {
+    ut::free(slot.mysql_template);
+    slot.mysql_template = nullptr;
+    slot.key.valid = false;
+  }
+  m_template_slot_next = 0;
+}
+
+bool ha_innobase::template_key_matches(bool whole_row, bool fetch_all_in_key,
+                                       bool fetch_primary_key_cols, bool icp) {
+  const bool current_valid =
+      m_template_key.valid && m_prebuilt->mysql_template != nullptr &&
+      m_prebuilt->template_type != ROW_MYSQL_NO_TEMPLATE &&
+      m_prebuilt->template_type != ROW_MYSQL_DUMMY_TEMPLATE;
+
+  bool found = current_valid &&
+               template_key_equal(m_template_key, table, m_prebuilt,
+                                  active_index, whole_row, fetch_all_in_key,
+                                  fetch_primary_key_cols, icp);
+
+  /* A handle used alternately by a few statements, e.g. a SELECT and an
+  UPDATE of the same table in a stored procedure loop, finds the template
+  of the other statement in a slot. */
+  for (size_t i = 0; !found && i < TEMPLATE_SLOTS; i++) {
+    Template_slot &slot = m_template_slots[i];
+
+    if (slot.mysql_template != nullptr &&
+        template_key_equal(slot.key, table, m_prebuilt, active_index,
+                           whole_row, fetch_all_in_key, fetch_primary_key_cols,
+                           icp)) {
+      template_slot_swap(slot);
+      found = true;
+    }
+  }
+
+  if (!found) {
+    if (current_valid) {
+      /* Keep the current template in a slot; build_template() reuses the
+      array of the slot that it replaces, or allocates one. */
+      size_t victim = TEMPLATE_SLOTS;
+      for (size_t i = 0; i < TEMPLATE_SLOTS && victim == TEMPLATE_SLOTS; i++) {
+        if (m_template_slots[i].mysql_template == nullptr ||
+            !m_template_slots[i].key.valid) {
+          victim = i;
+        }
+      }
+      if (victim == TEMPLATE_SLOTS) {
+        victim = m_template_slot_next;
+        m_template_slot_next = (m_template_slot_next + 1) % TEMPLATE_SLOTS;
+      }
+      template_slot_swap(m_template_slots[victim]);
+    }
+    m_template_key.valid = false;
+    return false;
   }
 
   /* row_search_mvcc() may have switched rec_field_no to the positions in
