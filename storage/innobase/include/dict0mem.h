@@ -981,6 +981,10 @@ constexpr uint16_t REC_LAYOUT_NULLABLE = 0x400;
 field can take two bytes (DATA_BIG_COL). */
 constexpr uint16_t REC_LAYOUT_BIG_COL = 0x800;
 
+/** Maximum number of leading integer fields described by
+rec_cache_t::int_key_offs. */
+constexpr size_t REC_INT_KEY_MAX_FIELDS = 8;
+
 /** If key is fixed length key then cache the record offsets on first
 computation. This will help save computation cycle that generate same
 redundant data. */
@@ -998,6 +1002,16 @@ struct rec_cache_t {
   array instead of the field and column objects. Only used for records of an
   index without instant columns or row versions; nullptr if not built. */
   const uint16_t *layout{nullptr};
+
+  /** Number of leading fields of the index that are ascending NOT NULL 4 or
+  8 byte integers (DATA_INT), at most REC_INT_KEY_MAX_FIELDS. They are the
+  first bytes of the data of a ROW_FORMAT=COMPACT or DYNAMIC record, leaf or
+  node pointer: field i starts at int_key_offs[i] and ends at
+  int_key_offs[i + 1]. Set together with layout; 0 if not built. */
+  uint8_t n_int_key_fields{0};
+
+  /** Offsets of the leading integer fields, see n_int_key_fields. */
+  uint8_t int_key_offs[REC_INT_KEY_MAX_FIELDS + 1]{};
 };
 
 /** Maximum number of records we insert or select from intrinsic table
