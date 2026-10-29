@@ -1003,6 +1003,9 @@ struct rec_cache_t {
   index without instant columns or row versions; nullptr if not built. */
   const uint16_t *layout{nullptr};
 
+  /** Two-byte field descriptors for redo records without row versions. */
+  const byte *log_field_lens{nullptr};
+
   /** Number of leading fields of the index that are ascending NOT NULL 4 or
   8 byte integers (DATA_INT), at most REC_INT_KEY_MAX_FIELDS. They are the
   first bytes of the data of a ROW_FORMAT=COMPACT or DYNAMIC record, leaf or
