@@ -2029,6 +2029,7 @@ dberr_t row_import::adjust_instant_metadata_in_taregt_table(
     }
     index->rec_cache.offsets = nullptr;
     index->rec_cache.nullable_cols = 0;
+    index->rec_cache.layout = nullptr;
   }
 
   /* FIXME: Force to discard the table, in case of any rollback later. */
@@ -2168,6 +2169,7 @@ dberr_t row_import::set_instant_info(THD *thd,
     }
     index->rec_cache.offsets = nullptr;
     index->rec_cache.nullable_cols = 0;
+    index->rec_cache.layout = nullptr;
   }
 
   /* FIXME: Force to discard the table, in case of any rollback later. */
