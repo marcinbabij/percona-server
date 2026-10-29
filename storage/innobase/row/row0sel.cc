@@ -3517,6 +3517,102 @@ static inline void row_sel_enqueue_cache_row_for_mysql(
   ++prebuilt->n_fetch_cached;
 }
 
+/** For a unique search on the clustered index, tries to position the cursor
+on the record that the previous search of the same handle positioned it on,
+if that record has the searched key and its page has not changed since the
+position was stored. A statement often reads a row that the previous one read,
+e.g. an UPDATE after a SELECT of the same row; this avoids a search from the
+root, whose upper levels all threads latch.
+@param[in,out]  pcur          cursor of the handle
+@param[in]      index         clustered index
+@param[in]      search_tuple  full key of the index
+@param[in,out]  mtr           mini-transaction
+@return true if the cursor is positioned on the record with the key */
+static bool row_sel_reuse_unique_position(btr_pcur_t *pcur,
+                                          dict_index_t *index,
+                                          const dtuple_t *search_tuple,
+                                          mtr_t *mtr) {
+  ut_ad(index->is_clustered());
+
+  /* The cursor is not positioned yet: read its fields, not its accessors. */
+  page_cur_t *const page_cur = &pcur->m_btr_cur.page_cur;
+  buf_block_t *const block = page_cur->block;
+
+  if (!pcur->m_old_stored || pcur->m_rel_pos != BTR_PCUR_ON ||
+      pcur->m_btr_cur.index != index || block == nullptr ||
+      page_cur->rec == nullptr || index->table->is_intrinsic()) {
+    return false;
+  }
+
+  /* Most stored positions are of other rows: compare the searched key with
+  the copy of the key stored with the position before latching. */
+  {
+    mem_heap_t *heap = nullptr;
+    ulint offsets_[REC_OFFS_NORMAL_SIZE];
+    rec_offs_init(offsets_);
+    const ulint *offsets =
+        rec_get_offsets(pcur->m_old_rec, index, offsets_,
+                        pcur->m_old_n_fields, UT_LOCATION_HERE, &heap);
+    const bool same = pcur->m_old_n_fields == dtuple_get_n_fields(search_tuple) &&
+                      cmp_dtuple_rec(search_tuple, pcur->m_old_rec, index,
+                                     offsets) == 0;
+    if (heap != nullptr) {
+      mem_heap_free(heap);
+    }
+    if (!same) {
+      return false;
+    }
+  }
+
+  /* The modify clock stored with the position must still be the one of the
+  block that the cursor is on: then no record of the page was moved or
+  removed since, and the record under the cursor is still in place. */
+  ulint latch_mode = BTR_SEARCH_LEAF;
+  if (!pcur->m_block_when_stored.run_with_hint([&](buf_block_t *hint) {
+        return hint == block &&
+               btr_cur_optimistic_latch_leaves(hint, pcur->m_modify_clock,
+                                               &latch_mode, &pcur->m_btr_cur,
+                                               __FILE__, __LINE__, mtr);
+      })) {
+    return false;
+  }
+
+  ut_ad(page_is_leaf(buf_block_get_frame(block)));
+  ut_ad(btr_page_get_index_id(buf_block_get_frame(block)) == index->id);
+
+  /* The cursor may have been moved after the position was stored, e.g. by a
+  search whose position was not stored; check the record it is on. The key
+  is unique in the index, so a record with the searched key is the one a
+  search would find. Otherwise release the block, which the search from the
+  root latches again: a thread must not S-latch a block twice. */
+  const rec_t *rec = page_cur->rec;
+  if (page_align(rec) != buf_block_get_frame(block) ||
+      !page_rec_is_user_rec(rec)) {
+    mtr->memo_release(block, MTR_MEMO_PAGE_S_FIX);
+    return false;
+  }
+
+  mem_heap_t *heap = nullptr;
+  ulint offsets_[REC_OFFS_NORMAL_SIZE];
+  rec_offs_init(offsets_);
+  const ulint *offsets =
+      rec_get_offsets(rec, index, offsets_, dtuple_get_n_fields(search_tuple),
+                      UT_LOCATION_HERE, &heap);
+  const bool found = cmp_dtuple_rec(search_tuple, rec, index, offsets) == 0;
+  if (heap != nullptr) {
+    mem_heap_free(heap);
+  }
+  if (!found) {
+    mtr->memo_release(block, MTR_MEMO_PAGE_S_FIX);
+    return false;
+  }
+
+  pcur->m_latch_mode = BTR_SEARCH_LEAF;
+  pcur->m_pos_state = BTR_PCUR_IS_POSITIONED;
+  pcur->m_search_mode = PAGE_CUR_GE;
+  return true;
+}
+
 /** Tries to do a shortcut to fetch a clustered index record with a unique key,
  using the hash index if possible (not always). We assume that the search
  mode is PAGE_CUR_GE, it is a consistent read, there is a read view in trx,
@@ -4790,8 +4886,11 @@ dberr_t row_search_mvcc(byte *buf, page_cur_mode_t mode,
       }
     }
 
-    pcur->open_no_init(index, search_tuple, mode, BTR_SEARCH_LEAF, 0, &mtr,
-                       UT_LOCATION_HERE);
+    if (!unique_search || !index->is_clustered() || mode != PAGE_CUR_GE ||
+        !row_sel_reuse_unique_position(pcur, index, search_tuple, &mtr)) {
+      pcur->open_no_init(index, search_tuple, mode, BTR_SEARCH_LEAF, 0, &mtr,
+                         UT_LOCATION_HERE);
+    }
 
     pcur->m_trx_if_known = trx;
 
@@ -5680,36 +5779,28 @@ rec_loop:
 
   /* From this point on, 'offsets' are invalid. */
 
-  /* We have an optimization to save CPU time: if this is a consistent
-  read on a unique condition on the clustered index, then we do not
-  store the pcur position, because any fetch next or prev will anyway
-  return 'end of file'. Exceptions are locking reads and the MySQL
-  HANDLER command where the user can move the cursor with PREV or NEXT
-  even after a unique search. */
+  /* Store the cursor position. A consistent read on a unique condition on
+  the clustered index would not need it for fetching a next or previous
+  record, which returns 'end of file', but the next statement of the handle
+  may search the same row, see row_sel_reuse_unique_position(). */
 
   err = DB_SUCCESS;
 
 idx_cond_failed:
-  if (!unique_search || !index->is_clustered() || direction != 0 ||
-      prebuilt->select_lock_type != LOCK_NONE || prebuilt->used_in_HANDLER ||
-      prebuilt->innodb_api) {
-    /* Inside an update always store the cursor position */
+  if (!spatial_search) {
+    pcur->store_position(&mtr);
+  }
 
-    if (!spatial_search) {
-      pcur->store_position(&mtr);
+  if (prebuilt->innodb_api && (pcur->get_rec() != result_rec)) {
+    ulint rec_size = rec_offs_size(offsets);
+    if (!prebuilt->innodb_api_rec_size ||
+        (prebuilt->innodb_api_rec_size < rec_size)) {
+      prebuilt->innodb_api_buf = static_cast<byte *>(
+          mem_heap_alloc(prebuilt->cursor_heap, rec_size));
+      prebuilt->innodb_api_rec_size = rec_size;
     }
-
-    if (prebuilt->innodb_api && (pcur->get_rec() != result_rec)) {
-      ulint rec_size = rec_offs_size(offsets);
-      if (!prebuilt->innodb_api_rec_size ||
-          (prebuilt->innodb_api_rec_size < rec_size)) {
-        prebuilt->innodb_api_buf = static_cast<byte *>(
-            mem_heap_alloc(prebuilt->cursor_heap, rec_size));
-        prebuilt->innodb_api_rec_size = rec_size;
-      }
-      prebuilt->innodb_api_rec =
-          rec_copy(prebuilt->innodb_api_buf, result_rec, offsets);
-    }
+    prebuilt->innodb_api_rec =
+        rec_copy(prebuilt->innodb_api_buf, result_rec, offsets);
   }
 
   goto normal_return;
