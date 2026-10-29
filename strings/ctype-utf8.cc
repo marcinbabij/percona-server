@@ -5535,6 +5535,10 @@ static int my_strnncollsp_utf8mb3(const CHARSET_INFO *cs, const uint8_t *s,
   const uint8_t *te = t + tlen;
   const MY_UNICASE_INFO *uni_plane = cs->caseinfo;
 
+  /* Identical byte strings are equal in every collation. Hash table
+  lookups of names (user variables, routines) compare mostly such keys. */
+  if (slen == tlen && memcmp(s, t, slen) == 0) return 0;
+
   while (s < se && t < te) {
     s_res = my_mb_wc_utf8mb3(&s_wc, s, se);
     t_res = my_mb_wc_utf8mb3(&t_wc, t, te);
