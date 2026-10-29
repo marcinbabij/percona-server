@@ -1126,7 +1126,32 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
   row_version_t row_version = INVALID_ROW_VERSION;
   uint16_t non_default_fields = 0;
 
-  if (temp) {
+  if (!temp && index->rec_cache.layout != nullptr &&
+      !index->has_instant_cols_or_row_versions()) {
+    /* What rec_init_null_and_len_comp() computes for a record of an index
+    without instant columns or row versions, without calling it. */
+    rec_insert_state = INSERTED_INTO_TABLE_WITH_NO_INSTANT_NO_VERSION;
+    non_default_fields = static_cast<uint16_t>(dict_index_get_n_fields(index));
+    nulls = rec - (REC_N_NEW_EXTRA_BYTES + 1);
+    n_null = index->n_nullable;
+    lens = nulls - UT_BITS_IN_BYTES(n_null);
+
+#ifdef UNIV_DEBUG
+    const byte *check_nulls;
+    const byte *check_lens;
+    uint16_t check_n_null;
+    uint16_t check_non_default_fields;
+    row_version_t check_row_version;
+    ut_ad(rec_init_null_and_len_comp(rec, index, &check_nulls, &check_lens,
+                                     &check_n_null, check_non_default_fields,
+                                     check_row_version) == rec_insert_state);
+    ut_ad(check_nulls == nulls);
+    ut_ad(check_lens == lens);
+    ut_ad(check_n_null == n_null);
+    ut_ad(check_non_default_fields == non_default_fields);
+    ut_ad(check_row_version == row_version);
+#endif /* UNIV_DEBUG */
+  } else if (temp) {
     rec_insert_state = rec_init_null_and_len_temp(
         rec, index, &nulls, &lens, &n_null, non_default_fields, row_version);
   } else {

@@ -261,6 +261,83 @@ void rec_init_offsets(const rec_t *rec, const dict_index_t *index,
     const size_t nullable_cols = index->get_nullable_before_instant_add_drop();
 
     const byte *lens = nulls - UT_BITS_IN_BYTES(nullable_cols);
+
+    const uint16_t *const layout = index->rec_cache.layout;
+
+#ifdef UNIV_DEBUG
+    /* Offsets computed from index->rec_cache.layout, to be compared with the
+    ones computed from the field and column objects. */
+    std::vector<ulint> layout_offsets;
+#endif /* UNIV_DEBUG */
+
+    if (layout != nullptr && !index->has_instant_cols_or_row_versions()) {
+      /* The same computation as in the loop below. */
+      const byte *layout_nulls = nulls;
+      const byte *layout_lens = lens;
+      ulint offs = 0;
+      ulint null_mask = 1;
+      const ulint n = rec_offs_n_fields(offsets);
+
+      for (ulint i = 0; i < n; i++) {
+        ulint len;
+
+        if (UNIV_UNLIKELY(i == n_node_ptr_field)) {
+          len = offs += REC_NODE_PTR_SIZE;
+          rec_offs_base(offsets)[i + 1] = len;
+          continue;
+        }
+
+        const uint16_t entry = layout[i];
+
+        if (entry & REC_LAYOUT_NULLABLE) {
+          if (UNIV_UNLIKELY(!(byte)null_mask)) {
+            layout_nulls--;
+            null_mask = 1;
+          }
+
+          if (*layout_nulls & null_mask) {
+            null_mask <<= 1;
+            rec_offs_base(offsets)[i + 1] = offs | REC_OFFS_SQL_NULL;
+            continue;
+          }
+          null_mask <<= 1;
+        }
+
+        const ulint fixed_len = entry & REC_LAYOUT_FIXED_LEN_MASK;
+
+        if (fixed_len != 0) {
+          len = offs += fixed_len;
+        } else {
+          len = *layout_lens--;
+
+          if ((entry & REC_LAYOUT_BIG_COL) && (len & 0x80)) {
+            /* 1exxxxxxx xxxxxxxx */
+            len <<= 8;
+            len |= *layout_lens--;
+
+            /* B-tree node pointers must not contain externally stored
+            columns. */
+            ut_a(!(len & 0x4000));
+            offs += len & 0x3fff;
+            len = offs;
+          } else {
+            len = offs += len;
+          }
+        }
+
+        rec_offs_base(offsets)[i + 1] = len;
+      }
+
+      *rec_offs_base(offsets) = (rec - (layout_lens + 1)) | REC_OFFS_COMPACT;
+
+#ifdef UNIV_DEBUG
+      layout_offsets.assign(rec_offs_base(offsets),
+                            rec_offs_base(offsets) + n + 1);
+#else
+      return;
+#endif /* UNIV_DEBUG */
+    }
+
     ulint offs = 0;
     ulint null_mask = 1;
 
@@ -340,6 +417,9 @@ void rec_init_offsets(const rec_t *rec, const dict_index_t *index,
 
     *rec_offs_base(offsets) = (rec - (lens + 1)) | REC_OFFS_COMPACT;
 
+    ut_ad(layout_offsets.empty() ||
+          std::equal(layout_offsets.begin(), layout_offsets.end(),
+                     rec_offs_base(offsets)));
   } else {
     rec_init_offsets_old(rec, index, offsets);
   }
