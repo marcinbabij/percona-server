@@ -1253,6 +1253,7 @@ int ha_innopart::close() {
   clear_ins_upd_nodes();
   clear_blob_heaps();
   clear_compress_heaps();
+  template_slots_free();
 
   /* Prevent double close of m_prebuilt->table. The real one was done
   done in m_part_share->close_table_parts(). */

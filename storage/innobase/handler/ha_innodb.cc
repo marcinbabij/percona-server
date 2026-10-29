@@ -225,6 +225,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #ifdef HAVE_UNISTD_H
@@ -8460,6 +8461,8 @@ int ha_innobase::close() {
 
   free_share_and_nullify(&m_share);
 
+  template_slots_free();
+
   row_prebuilt_free(m_prebuilt, false);
 
   if (m_upd_buf != nullptr) {
@@ -9499,19 +9502,15 @@ void ha_innobase::build_template(bool whole_row) {
   template_key_store(whole_row, fetch_all_in_key, fetch_primary_key_cols, icp);
 }
 
-bool ha_innobase::template_key_matches(bool whole_row, bool fetch_all_in_key,
-                                       bool fetch_primary_key_cols, bool icp) {
-  const Template_key &key = m_template_key;
-
-  if (!key.valid || m_prebuilt->mysql_template == nullptr ||
-      m_prebuilt->template_type == ROW_MYSQL_NO_TEMPLATE ||
-      m_prebuilt->template_type == ROW_MYSQL_DUMMY_TEMPLATE ||
-      key.table != table || key.ib_table != m_prebuilt->table ||
-      key.index != m_prebuilt->index ||
-      key.whole_row != whole_row || key.fetch_all_in_key != fetch_all_in_key ||
+bool ha_innobase::template_key_equal(const Template_key &key, bool whole_row,
+                                     bool fetch_all_in_key,
+                                     bool fetch_primary_key_cols, bool icp) const {
+  if (!key.valid || key.table != table || key.ib_table != m_prebuilt->table ||
+      key.index != m_prebuilt->index || key.whole_row != whole_row ||
+      key.fetch_all_in_key != fetch_all_in_key ||
       key.fetch_primary_key_cols != fetch_primary_key_cols ||
-      key.read_just_key != (m_prebuilt->read_just_key != 0) ||
-      key.icp != icp || (icp && key.active_index != active_index)) {
+      key.read_just_key != (m_prebuilt->read_just_key != 0) || key.icp != icp ||
+      (icp && key.active_index != active_index)) {
     return false;
   }
 
@@ -9524,6 +9523,73 @@ bool ha_innobase::template_key_matches(bool whole_row, bool fetch_all_in_key,
         memcmp(key.write_set, table->write_set->bitmap, n_bytes) != 0) {
       return false;
     }
+  }
+
+  return true;
+}
+
+void ha_innobase::template_slot_swap(Template_slot &slot) {
+  std::swap(m_template_key, slot.key);
+  std::swap(m_prebuilt->mysql_template, slot.mysql_template);
+
+  const Template_state state = std::exchange(slot.state, template_state());
+  m_prebuilt->template_type = state.type;
+  m_prebuilt->n_template = state.fields;
+  m_prebuilt->null_bitmap_len = state.null_bytes;
+  m_prebuilt->need_to_access_clustered = state.needs_clustered;
+  m_prebuilt->templ_contains_blob = state.contains_blob;
+  m_prebuilt->templ_contains_fixed_point = state.contains_fixed_point;
+  m_prebuilt->mysql_prefix_len = state.mysql_prefix_len;
+  m_prebuilt->idx_cond = state.icp;
+  m_prebuilt->idx_cond_n_cols = state.icp_columns;
+}
+
+void ha_innobase::template_slots_free() {
+  for (auto &slot : m_template_slots) {
+    ut::free(slot.mysql_template);
+    slot.mysql_template = nullptr;
+    slot.key.valid = false;
+  }
+  m_template_slot_next = 0;
+}
+
+bool ha_innobase::template_key_matches(bool whole_row, bool fetch_all_in_key,
+                                       bool fetch_primary_key_cols, bool icp) {
+  const bool current_valid =
+      m_template_key.valid && m_prebuilt->mysql_template != nullptr &&
+      m_prebuilt->template_type != ROW_MYSQL_NO_TEMPLATE &&
+      m_prebuilt->template_type != ROW_MYSQL_DUMMY_TEMPLATE;
+
+  auto matches = [&](const Template_key &key) {
+    return template_key_equal(key, whole_row, fetch_all_in_key,
+                              fetch_primary_key_cols, icp);
+  };
+  if (!current_valid || !matches(m_template_key)) {
+    /* An invalidated template, e.g. by reset_template() or check(), must
+    not be found in a slot. */
+    m_template_key.valid = current_valid;
+    Template_slot *unused = nullptr;
+    Template_slot *match = nullptr;
+    for (auto &slot : m_template_slots) {
+      if (slot.mysql_template != nullptr && matches(slot.key)) {
+        match = &slot;
+        break;
+      }
+      if (unused == nullptr && (slot.mysql_template == nullptr || !slot.key.valid))
+        unused = &slot;
+    }
+    if (match == nullptr) {
+      if (current_valid) {
+        if (unused == nullptr) {
+          unused = &m_template_slots[m_template_slot_next];
+          m_template_slot_next = (m_template_slot_next + 1) % TEMPLATE_SLOTS;
+        }
+        template_slot_swap(*unused);
+      }
+      m_template_key.valid = false;
+      return false;
+    }
+    template_slot_swap(*match);
   }
 
   /* row_search_mvcc() may have switched rec_field_no to the positions in

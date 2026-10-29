@@ -709,6 +709,9 @@ class ha_innobase : public handler {
   void template_key_store(bool whole_row, bool fetch_all_in_key,
                           bool fetch_primary_key_cols, bool icp);
 
+  /** Frees the templates kept in m_template_slots. */
+  void template_slots_free();
+
   /** Returns statistics information of the table to the MySQL interpreter, in
   various fields of the handle object.
   @param[in]    flag            what information is requested
@@ -873,7 +876,37 @@ class ha_innobase : public handler {
     used for a whole row */
     my_bitmap_map read_set[TEMPLATE_KEY_WORDS]{};
     my_bitmap_map write_set[TEMPLATE_KEY_WORDS]{};
-  } m_template_key;
+  };
+
+  /** Inputs of the current template in m_prebuilt */
+  Template_key m_template_key;
+
+  /** A template built before the current one, with the m_prebuilt fields
+  that build_template() sets */
+  struct Template_slot {
+    Template_key key;
+    mysql_row_templ_t *mysql_template{nullptr};
+    Template_state state;
+  };
+
+  /** Number of templates kept besides the current one */
+  static constexpr size_t TEMPLATE_SLOTS = 3;
+
+  /** Templates of other inputs, for a handle that a few statements use
+  alternately */
+  Template_slot m_template_slots[TEMPLATE_SLOTS];
+
+  /** Slot to replace when all slots are used */
+  size_t m_template_slot_next{0};
+
+  /** Exchanges the current template with a kept one.
+  @param[in,out] slot  kept template */
+  void template_slot_swap(Template_slot &slot);
+
+  /** Whether the stored template key matches this handle's current inputs. */
+  bool template_key_equal(const Template_key &key, bool whole_row,
+                          bool fetch_all_in_key, bool fetch_primary_key_cols,
+                          bool icp) const;
 
   /** Get the table stats.
   @param[in]  flag       flag indicating which statistics to return
