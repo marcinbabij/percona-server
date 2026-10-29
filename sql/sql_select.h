@@ -93,6 +93,7 @@ class Sql_cmd_select : public Sql_cmd_dml {
   bool precheck(THD *thd) override;
   bool check_privileges(THD *thd) override;
   bool prepare_inner(THD *thd) override;
+  bool execute_inner(THD *thd) override;
 };
 
 /**

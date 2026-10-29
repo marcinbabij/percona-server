@@ -33,6 +33,8 @@
 
 #include "sql/sql_select.h"
 
+#include <span>
+
 #include <stdio.h>
 #include <string.h>
 
@@ -77,6 +79,7 @@
 #include "sql/handler.h"
 #include "sql/intrusive_list_iterator.h"
 #include "sql/item.h"
+#include "sql/item_cmpfunc.h"
 #include "sql/item_func.h"
 #include "sql/item_json_func.h"
 #include "sql/item_subselect.h"
@@ -99,6 +102,7 @@
 #include "sql/opt_trace.h"
 #include "sql/opt_trace_context.h"
 #include "sql/parse_tree_node_base.h"
+#include "sql/protocol.h"
 #include "sql/query_options.h"
 #include "sql/query_result.h"
 #include "sql/range_optimizer/path_helpers.h"
@@ -1109,6 +1113,245 @@ void notify_plugins_after_select(THD *thd, const Sql_cmd *cmd) {
         return false;
       },
       MYSQL_STORAGE_ENGINE_PLUGIN, &executed_in);
+}
+
+namespace {
+
+/** A full or leading integer primary key bound by a stored-program WHERE. */
+struct Sp_point_key {
+  TABLE *table{nullptr};
+  uint parts{0};
+  Item *values[MAX_REF_PARTS]{};
+
+  bool full() const;
+
+  /**
+    Open the primary index and read the row or first matching prefix with
+    the statement's lock mode. The caller closes the index if opened. The
+    key buffer and its length can be passed to ha_index_next_same() to
+    continue a prefix scan.
+    @return 1 on error or kill (reported), 0 on a row, -1 if none matches
+  */
+  int read(THD *thd, uchar *buffer, uint *length) const;
+};
+
+/** Bind every conjunct exactly once to a leading key part of one table. */
+bool bind_sp_point_keys(Item *where, std::span<Sp_point_key> keys);
+
+bool Sp_point_key::full() const {
+  return parts == table->key_info[table->s->primary_key].user_defined_key_parts;
+}
+
+/** Match a field and a literal or routine variable on either side of '='. */
+static bool sp_int_equality(Item *cond, Field **column, Item **value) {
+  if (cond->type() != Item::FUNC_ITEM) return false;
+  Item_func *func = down_cast<Item_func *>(cond);
+  if (func->functype() != Item_func::EQ_FUNC) return false;
+  Item **args = func->arguments();
+  const uint side = args[0]->type() == Item::FIELD_ITEM ? 0 : 1;
+  if (args[side]->type() != Item::FIELD_ITEM) return false;
+  *column = down_cast<Item_field *>(args[side])->field;
+  *value = args[1 - side];
+  return *column != nullptr && is_integer_type((*column)->type()) &&
+         ((*value)->type() == Item::ROUTINE_FIELD_ITEM ||
+          (*value)->type() == Item::INT_ITEM) &&
+         (*value)->result_type() == INT_RESULT;
+}
+
+bool bind_sp_point_keys(Item *where, std::span<Sp_point_key> keys) {
+  if (where == nullptr) return false;
+  for (const Sp_point_key &key : keys) {
+    if (key.table->s->primary_key == MAX_KEY) return false;
+    const KEY &pk = key.table->key_info[key.table->s->primary_key];
+    // CREATE TABLE limits every key to handler::max_key_parts().
+    assert(pk.user_defined_key_parts <= MAX_REF_PARTS);
+    for (uint i = 0; i < pk.user_defined_key_parts; ++i) {
+      const KEY_PART_INFO &part = pk.key_part[i];
+      if (!is_integer_type(part.field->type()) || part.field->is_nullable() ||
+          part.length != part.field->key_length())
+        return false;
+    }
+  }
+
+  auto bind = [&](Item *term) {
+    Field *field;
+    Item *value;
+    if (!sp_int_equality(term, &field, &value) ||
+        !is_integer_type(value->data_type()))
+      return false;
+    for (Sp_point_key &key : keys) {
+      if (key.table != field->table) continue;
+      const KEY &pk = key.table->key_info[key.table->s->primary_key];
+      for (uint i = 0; i < pk.user_defined_key_parts; ++i) {
+        if (pk.key_part[i].field->field_index() != field->field_index())
+          continue;
+        if (key.values[i] != nullptr) return false;
+        key.values[i] = value;
+        ++key.parts;
+        return true;
+      }
+    }
+    return false;
+  };
+  if (where->type() == Item::COND_ITEM) {
+    Item_cond *cond = down_cast<Item_cond *>(where);
+    if (cond->functype() != Item_func::COND_AND_FUNC) return false;
+    for (Item &term : *cond->argument_list()) {
+      if (!bind(&term)) return false;
+    }
+  } else if (!bind(where)) {
+    return false;
+  }
+
+  for (const Sp_point_key &key : keys) {
+    if (key.parts == 0 || std::find(key.values, key.values + key.parts,
+                                    nullptr) != key.values + key.parts)
+      return false;
+  }
+  return true;
+}
+
+int Sp_point_key::read(THD *thd, uchar *buffer, uint *length) const {
+  const uint index = table->s->primary_key;
+  const KEY &pk = table->key_info[index];
+  uchar *pos = buffer;
+  for (uint i = 0; i < parts; ++i) {
+    const KEY_PART_INFO &part = pk.key_part[i];
+    Item *item = values[i];
+    const longlong v = item->val_int();
+    if (thd->is_error()) return 1;
+    if (item->null_value) return -1;
+
+    const ulonglong max = part.field->get_max_int_value();
+    if (!item->unsigned_flag && v < 0) {
+      if (part.field->is_unsigned() || v < -static_cast<longlong>(max) - 1)
+        return -1;
+    } else if (static_cast<ulonglong>(v) > max) {
+      return -1;
+    }
+
+    // InnoDB integer key parts use the low bytes of the little-endian value.
+    assert(part.length == part.store_length &&
+           part.length == part.field->pack_length() && part.length <= 8);
+    uchar bytes[8];
+    int8store(bytes, static_cast<ulonglong>(v));
+    memcpy(pos, bytes, part.length);
+    pos += part.length;
+  }
+  *length = static_cast<uint>(pos - buffer);
+  int error = table->file->ha_index_init(index, false);
+  if (error == 0)
+    error = table->file->ha_index_read_map(table->record[0], buffer,
+                                           make_prev_keypart_map(parts),
+                                           HA_READ_KEY_EXACT);
+  if (error != 0 && report_handler_error(table, error) > 0) return 1;
+  if (thd->killed) {
+    thd->send_kill_message();
+    return 1;
+  }
+  return error == 0 ? 0 : -1;
+}
+
+}  // namespace
+
+namespace {
+
+/** Match SELECT INTO shapes whose rows and result can be produced directly. */
+bool sp_select_table(const Table_ref *tr) {
+  const TABLE *table = tr->table;
+  return table != nullptr && tr->is_base_table() && !tr->outer_join &&
+         tr->join_cond() == nullptr && !tr->has_tablesample() &&
+         tr->index_hints == nullptr && tr->opt_hints_table == nullptr &&
+         tr->lock_descriptor().action == THR_DEFAULT &&
+         table->file->ht->db_type == DB_TYPE_INNODB &&
+         table->part_info == nullptr && table->vfield == nullptr &&
+         table->s->tmp_table == NO_TMP_TABLE;
+}
+
+bool is_sp_point_query(THD *thd, LEX *lex) {
+  if (thd->sp_runtime_ctx == nullptr || lex->is_explain() ||
+      thd->opt_trace.is_started() || lex->using_secondary_engine() ||
+      thd->secondary_engine_optimization() ==
+          Secondary_engine_optimization::SECONDARY ||
+      !lex->unit->is_simple())
+    return false;
+
+  // max_join_size requires the optimizer's row-access estimate.
+  if (!(thd->variables.option_bits & OPTION_BIG_SELECTS)) return false;
+  const Query_block *qb = lex->unit->first_query_block();
+  return qb->leaf_table_count >= 1 && qb->leaf_table_count <= 1 &&
+         !qb->is_grouped() && !qb->is_ordered() &&
+         qb->having_cond() == nullptr && !qb->has_windows() &&
+         qb->offset_limit == nullptr && !qb->has_limit() &&
+         qb->get_limit(thd) != 0 &&
+         qb->first_inner_query_expression() == nullptr && !qb->has_ft_funcs() &&
+         (qb->opt_hints_qb == nullptr || qb->opt_hints_qb->is_empty()) &&
+         !(qb->active_options() & (SELECT_DISTINCT | OPTION_FOUND_ROWS |
+                                   OPTION_BUFFER_RESULT | SELECT_NO_UNLOCK));
+}
+
+/** Send one SELECT INTO result through the regular result object. */
+bool send_sp_point_result(THD *thd, LEX *lex, Query_dumpvar *result, bool found,
+                          ha_rows examined) {
+  lex->set_exec_completed();
+  auto &fields = lex->unit->first_query_block()->fields;
+  if (result->start_execution(thd) ||
+      result->send_result_set_metadata(
+          thd, fields, Protocol::SEND_NUM_ROWS | Protocol::SEND_EOF))
+    return true;
+  thd->get_stmt_da()->reset_current_row_for_condition();
+  thd->inc_examined_row_count(examined);
+  if (found) {
+    if (result->send_data(thd, fields)) return true;
+    thd->get_stmt_da()->inc_current_row_for_condition();
+  }
+  thd->current_found_rows = found;
+  if (result->send_eof(thd)) return true;
+  notify_plugins_after_select(thd, lex->m_sql_cmd);
+  return false;
+}
+
+}  // namespace
+
+bool Sql_cmd_select::execute_inner(THD *thd) {
+  if (!is_sp_point_query(thd, lex)) return Sql_cmd_dml::execute_inner(thd);
+  Query_block *qb = lex->unit->first_query_block();
+  auto *result = dynamic_cast<Query_dumpvar *>(lex->unit->query_result());
+  if (result == nullptr) return Sql_cmd_dml::execute_inner(thd);
+
+  Sp_point_key keys[1];
+  std::span<Sp_point_key> used(keys, qb->leaf_table_count);
+  Table_ref *tr = qb->leaf_tables;
+  for (Sp_point_key &key : used) {
+    if (tr == nullptr || !sp_select_table(tr))
+      return Sql_cmd_dml::execute_inner(thd);
+    key.table = tr->table;
+    tr = tr->next_leaf;
+  }
+  if (!bind_sp_point_keys(qb->where_cond(), used))
+    return Sql_cmd_dml::execute_inner(thd);
+  for (const Sp_point_key &key : used) {
+    if (!key.full()) return Sql_cmd_dml::execute_inner(thd);
+  }
+  for (Item *item : qb->visible_fields()) {
+    if (item->type() != Item::FIELD_ITEM)
+      return Sql_cmd_dml::execute_inner(thd);
+    // A column of this query block belongs to one of its base leaf tables.
+  }
+
+  THD_STAGE_INFO(thd, stage_executing);
+  DEBUG_SYNC(thd, "before_join_exec");
+  bool found = true;
+  for (const Sp_point_key &key : used) {
+    // The clustered primary key needs no index-only (keyread) mode.
+    uchar buffer[MAX_KEY_LENGTH];
+    uint length;
+    const int status = key.read(thd, buffer, &length);
+    key.table->file->ha_index_or_rnd_end();
+    if (status > 0) return true;
+    if (status < 0) found = false;
+  }
+  return send_sp_point_result(thd, lex, result, found, found);
 }
 
 /**

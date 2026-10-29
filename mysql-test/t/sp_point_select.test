@@ -1,0 +1,83 @@
+--echo #
+--echo # SELECT ... INTO of a stored program by the full integer primary key
+--echo # of one table reads the row directly (no optimizer): results must be
+--echo # the same as with the optimizer.
+--echo #
+
+CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, c VARCHAR(10), d INT,
+                PRIMARY KEY (a, b)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1, 'x', 10), (1, 2, 'y', 20), (2, 1, 'z', NULL);
+CREATE TABLE tu (a INT UNSIGNED NOT NULL PRIMARY KEY, c VARCHAR(10))
+  ENGINE=InnoDB;
+INSERT INTO tu VALUES (0, 'zero'), (4294967295, 'max');
+
+DELIMITER |;
+CREATE PROCEDURE p(IN x INT, IN y INT)
+BEGIN
+  DECLARE vc VARCHAR(10) DEFAULT 'init';
+  DECLARE vd INT DEFAULT -1;
+  SELECT c, d INTO vc, vd FROM t WHERE a = x AND b = y;
+  SELECT vc, vd;
+END|
+CREATE PROCEDURE q(IN x BIGINT)
+BEGIN
+  DECLARE vc VARCHAR(10) DEFAULT 'init';
+  SELECT c INTO vc FROM t WHERE b = 1 AND a = x;
+  SELECT vc;
+END|
+CREATE PROCEDURE qu(IN x BIGINT)
+BEGIN
+  DECLARE vc VARCHAR(10) DEFAULT 'init';
+  SELECT c INTO vc FROM tu WHERE a = x;
+  SELECT vc;
+END|
+CREATE PROCEDURE r(IN x INT)
+BEGIN
+  DECLARE vd INT DEFAULT -1;
+  DECLARE EXIT HANDLER FOR NOT FOUND SELECT 'not found' AS handler;
+  SELECT d INTO vd FROM t WHERE a = x AND b = 1 FOR UPDATE;
+  SELECT vd;
+END|
+CREATE PROCEDURE u(IN x INT)
+BEGIN
+  SELECT c, d INTO @uc, @ud FROM t WHERE a = x AND b = 2;
+END|
+DELIMITER ;|
+
+--echo # Found rows, a NULL column
+CALL p(1, 2);
+CALL p(2, 1);
+--echo # No row, NULL and out-of-range keys: warning, variables unchanged
+CALL p(3, 3);
+CALL p(NULL, 1);
+CALL q(4294967297);
+CALL q(-2147483649);
+CALL q(2);
+--echo # Unsigned key column
+CALL qu(4294967295);
+CALL qu(0);
+CALL qu(-1);
+CALL qu(4294967296);
+--echo # NOT FOUND handler, locking read
+BEGIN;
+CALL r(1);
+CALL r(5);
+COMMIT;
+--echo # User variables
+SET @uc = 'init', @ud = -1;
+CALL u(1);
+SELECT @uc, @ud;
+CALL u(7);
+SELECT @uc, @ud;
+--echo # Repeated execution of the same statement
+CALL p(1, 1);
+CALL p(1, 2);
+CALL p(9, 9);
+CALL p(1, 1);
+
+DROP PROCEDURE p;
+DROP PROCEDURE q;
+DROP PROCEDURE qu;
+DROP PROCEDURE r;
+DROP PROCEDURE u;
+DROP TABLE t, tu;
