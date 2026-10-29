@@ -299,6 +299,24 @@ QUICK_RANGE::QUICK_RANGE(MEM_ROOT *mem_root, const uchar *min_key_arg,
   }
 }
 
+/** Describe an index part for the range optimizer and its range scans. */
+static KEY_PART range_key_part(const KEY &index, uint16 keyno, uint16 part) {
+  const KEY_PART_INFO &kp = index.key_part[part];
+  KEY_PART result;
+  result.key = keyno;
+  result.part = part;
+  result.length = kp.length;
+  result.store_length = kp.store_length;
+  result.field = kp.field;
+  result.null_bit = kp.null_bit;
+  result.image_type =
+      part < index.user_defined_key_parts && (index.flags & HA_SPATIAL)
+          ? Field::itMBR
+          : Field::itRAW;
+  result.flag = kp.key_part_flag;
+  return result;
+}
+
 bool setup_range_optimizer_param(THD *thd, MEM_ROOT *return_mem_root,
                                  MEM_ROOT *temp_mem_root, Key_map keys_to_use,
                                  TABLE *table, Query_block *query_block,
@@ -364,18 +382,7 @@ bool setup_range_optimizer_param(THD *thd, MEM_ROOT *return_mem_root,
       Opt_trace_array trace_keypart(trace, "key_parts");
       for (uint part = 0; part < actual_key_parts(key_info);
            part++, key_parts++, key_part_info++) {
-        key_parts->key = param->keys;
-        key_parts->part = part;
-        key_parts->length = key_part_info->length;
-        key_parts->store_length = key_part_info->store_length;
-        key_parts->field = key_part_info->field;
-        key_parts->null_bit = key_part_info->null_bit;
-        key_parts->image_type = (part < key_info->user_defined_key_parts &&
-                                 key_info->flags & HA_SPATIAL)
-                                    ? Field::itMBR
-                                    : Field::itRAW;
-        /* Only HA_PART_KEY_SEG is used */
-        key_parts->flag = key_part_info->key_part_flag;
+        *key_parts = range_key_part(*key_info, param->keys, part);
         trace_keypart.add_utf8(
             get_field_name_or_expression(thd, key_part_info->field));
       }
@@ -780,6 +787,255 @@ int test_quick_select(THD *thd, MEM_ROOT *return_mem_root,
   } else {
     return *path != nullptr;
   }
+}
+
+/**
+  A single-row range on a unique index that test_quick_select() chose for a
+  statement of a stored program and a table; see test_quick_select_sp().
+*/
+struct Unique_point_plan {
+  /**
+    The range scan and its range. Their key part, range and key pointers
+    refer to the execution that made the plan: make_unique_point_path()
+    builds them again.
+  */
+  AccessPath path;
+  QUICK_RANGE range;
+  /// KEY_PART::key of the index in the range optimizer parameters
+  uint16 param_keyno;
+  const TABLE_SHARE *share;
+  ulonglong table_version;
+  uint uses;
+};
+
+namespace {
+constexpr uint UNIQUE_POINT_PLAN_REFRESH = 64;
+
+/**
+  Finds the value that a conjunct of the condition binds a field to with an
+  equality, if it is an integer value the range optimizer uses as is and no
+  other conjunct uses the field. Another equality or a range on the field
+  (a = x AND a = y, a = x AND a > y) makes the range empty for some values,
+  so a single point found for one execution is not one for the next.
+
+  @param cond   condition of the statement
+  @param field  field of a key part
+
+  @return the value, or nullptr
+*/
+Item *bound_int_value(Item *cond, const Field *field) {
+  const auto from_eq = [field](Item *item) -> Item * {
+    if (item->type() != Item::FUNC_ITEM ||
+        down_cast<Item_func *>(item)->functype() != Item_func::EQ_FUNC)
+      return nullptr;
+    Item **args = down_cast<Item_func *>(item)->arguments();
+    for (int i = 0; i < 2; i++) {
+      Item *const column = args[i]->real_item();
+      Item *const value = args[1 - i];
+      if (column->type() == Item::FIELD_ITEM &&
+          down_cast<Item_field *>(column)->field == field &&
+          value->const_for_execution() &&
+          !value->has_subquery() && !value->has_stored_program() &&
+          value->result_type() == INT_RESULT)
+        return value;
+    }
+    return nullptr;
+  };
+
+  if (cond->type() == Item::COND_ITEM) {
+    if (down_cast<Item_cond *>(cond)->functype() != Item_func::COND_AND_FUNC)
+      return nullptr;
+    Item *bound = nullptr;
+    for (Item &item : *down_cast<Item_cond *>(cond)->argument_list()) {
+      if (Item *value = from_eq(&item)) {
+        if (bound != nullptr) return nullptr;
+        bound = value;
+      } else if (item.walk(&Item::find_field_processor, enum_walk::PREFIX,
+                           pointer_cast<uchar *>(const_cast<Field *>(field)))) {
+        return nullptr;
+      }
+    }
+    return bound;
+  }
+  return from_eq(cond);
+}
+
+/**
+  Checks that the index of a plan is a unique index on NOT NULL integer
+  columns that the condition binds to integer values, and stores the values
+  in the fields as the range optimizer does.
+
+  @return false if the plan cannot be used for these values
+*/
+bool store_unique_point_values(TABLE *table, Item *cond,
+                               const Unique_point_plan &plan) {
+  const auto &scan = plan.path.index_range_scan();
+  if (scan.index >= table->s->keys) return false;
+  const KEY *key_info = &table->key_info[scan.index];
+  if (!(key_info->flags & HA_NOSAME) || (key_info->flags & HA_NULL_PART_KEY) ||
+      (key_info->flags & HA_SPATIAL) ||
+      scan.num_used_key_parts != key_info->user_defined_key_parts)
+    return false;
+
+  for (uint part = 0; part < scan.num_used_key_parts; part++) {
+    Field *const field = key_info->key_part[part].field;
+    if (!is_integer_type(field->real_type()) || field->is_nullable() ||
+        field->is_virtual_gcol())
+      return false;
+
+    Item *const value = bound_int_value(cond, field);
+    if (value == nullptr) return false;
+    /*
+      Any other outcome makes the range optimizer find an impossible or
+      an inexact range; let it handle that.
+    */
+    if (value->save_in_field_no_warnings(field, true) != TYPE_OK)
+      return false;
+  }
+  return true;
+}
+
+/**
+  Builds the access path of a plan for the values stored in the fields by
+  store_unique_point_values(), and sets the TABLE members that single-table
+  UPDATE and DELETE read. The other estimates check_quick_select() sets are
+  read by the join optimizer and for ORDER BY only.
+*/
+AccessPath *make_unique_point_path(MEM_ROOT *return_mem_root, TABLE *table,
+                                   const Unique_point_plan &plan) {
+  const uint keynr = plan.path.index_range_scan().index;
+  const KEY *key_info = &table->key_info[keynr];
+  const uint num_parts = actual_key_parts(key_info);
+  // A point on every key part: the key of the range is the whole key.
+  const uint key_length = plan.range.min_length;
+
+  KEY_PART *key_parts = return_mem_root->ArrayAlloc<KEY_PART>(num_parts);
+  if (key_parts == nullptr) return nullptr;
+  for (uint part = 0; part < num_parts; part++)
+    key_parts[part] = range_key_part(*key_info, plan.param_keyno, part);
+
+  /* QUICK_RANGE copies one byte more than the key length. */
+  uchar *key = return_mem_root->ArrayAlloc<uchar>(key_length + 1);
+  QUICK_RANGE **ranges = return_mem_root->ArrayAlloc<QUICK_RANGE *>(1);
+  AccessPath *path = new (return_mem_root) AccessPath(plan.path);
+  if (key == nullptr || ranges == nullptr || path == nullptr) return nullptr;
+  key_copy(key, table->record[0], key_info, key_length);
+  key[key_length] = 0;
+  ranges[0] = new (return_mem_root) QUICK_RANGE(
+      return_mem_root, key, key_length, plan.range.min_keypart_map, key,
+      key_length, plan.range.max_keypart_map, plan.range.flag,
+      plan.range.rkey_func_flag);
+  if (ranges[0] == nullptr || ranges[0]->min_key == nullptr ||
+      ranges[0]->max_key == nullptr)
+    return nullptr;
+  path->index_range_scan().used_key_part = key_parts;
+  path->index_range_scan().ranges = ranges;
+
+  table->quick_keys.set_bit(keynr);
+  table->possible_quick_keys.set_bit(keynr);
+  return path;
+}
+
+/**
+  Makes a plan of the access path that test_quick_select() returned, if it
+  is a single-row range on a unique index whose parts the condition binds.
+
+  @return false if the path is not such a range
+*/
+bool get_unique_point_plan(TABLE *table, Item *cond, const AccessPath *path,
+                           Unique_point_plan *plan) {
+  if (path == nullptr || path->type != AccessPath::INDEX_RANGE_SCAN)
+    return false;
+  const auto &scan = path->index_range_scan();
+  if (scan.num_ranges != 1 || scan.geometry || scan.reverse ||
+      scan.reuse_handler || scan.need_rows_in_rowid_order)
+    return false;
+  const QUICK_RANGE *range = scan.ranges[0];
+  if ((range->flag & (EQ_RANGE | UNIQUE_RANGE)) != (EQ_RANGE | UNIQUE_RANGE) ||
+      (range->flag & (NULL_RANGE | GEOM_FLAG)) != 0)
+    return false;
+
+  plan->path = *path;
+  plan->range = *range;
+  plan->param_keyno = scan.used_key_part[0].key;
+  plan->share = table->s;
+  plan->table_version = table->s->get_table_def_version();
+  plan->uses = 0;
+
+  /* The condition must bind every key part, as it does for later uses. */
+  return store_unique_point_values(table, cond, *plan) &&
+         range->min_length == range->max_length &&
+         memcmp(range->min_key, range->max_key, range->min_length) == 0;
+}
+
+}  // namespace
+
+int test_quick_select_sp(THD *thd, MEM_ROOT *return_mem_root,
+                         MEM_ROOT *temp_mem_root, Key_map keys_to_use,
+                         ha_rows limit, bool has_order_by,
+                         bool force_quick_range, TABLE *table,
+                         bool skip_records_in_range, Item *cond,
+                         Key_map *needed_reg, bool ignore_table_scan,
+                         Query_block *query_block, AccessPath **path) {
+  const auto full_analysis = [&]() {
+    return test_quick_select(thd, return_mem_root, temp_mem_root, keys_to_use,
+                             0, 0, limit, force_quick_range,
+                             ORDER_NOT_RELEVANT, table, skip_records_in_range,
+                             cond, needed_reg, ignore_table_scan, query_block,
+                             path);
+  };
+
+  /*
+    Under sql_safe_updates the range analysis also warns about indexes that
+    a conversion makes unusable, which a kept point would not repeat.
+  */
+  if (thd->sp_runtime_ctx == nullptr || thd->stmt_arena->is_regular() ||
+      cond == nullptr || force_quick_range ||
+      limit != HA_POS_ERROR || has_order_by || thd->lex->is_explain() ||
+      thd->opt_trace.is_started() || table->part_info != nullptr ||
+      (table->file->ha_table_flags() & HA_NO_INDEX_ACCESS) != 0 ||
+      table->pos_in_table_list == nullptr ||
+      table->pos_in_table_list->opt_hints_table != nullptr)
+    return full_analysis();
+
+  /*
+    The kept point is not compared with a full analysis: that can find
+    another valid outcome for the same values, e.g. an impossible range from
+    a contradiction on another index (k > x AND k < y), or no range under a
+    changed range_optimizer_max_mem_size. UPDATE and DELETE evaluate the
+    whole condition for the row read, so the point is still correct.
+  */
+  Unique_point_plan *cached = query_block->sp_unique_point_plan;
+  if (cached != nullptr && cached->share == table->s &&
+      cached->table_version == table->s->get_table_def_version() &&
+      ++cached->uses < UNIQUE_POINT_PLAN_REFRESH &&
+      keys_to_use.is_set(cached->path.index_range_scan().index) &&
+      table->keys_in_use_for_query.is_set(
+          cached->path.index_range_scan().index) &&
+      store_unique_point_values(table, cond, *cached)) {
+    AccessPath *replayed =
+        make_unique_point_path(return_mem_root, table, *cached);
+    if (replayed != nullptr) {
+      needed_reg->clear_all();
+      *path = replayed;
+      return 1;
+    }
+  }
+
+  const int result = full_analysis();
+  if (thd->is_error()) return result;
+
+  Unique_point_plan plan;
+  if (result > 0 && get_unique_point_plan(table, cond, *path, &plan)) {
+    if (cached == nullptr)
+      cached = query_block->sp_unique_point_plan =
+          new (thd->stmt_arena->mem_root) Unique_point_plan;
+    if (cached != nullptr) *cached = plan;
+  } else if (cached != nullptr) {
+    // Keep the allocation for the next eligible execution.
+    cached->share = nullptr;
+  }
+  return result;
 }
 
 /**

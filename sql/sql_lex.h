@@ -120,6 +120,7 @@ class Query_result;
 class Query_result_interceptor;
 class Query_result_union;
 class Query_block;
+struct Unique_point_plan;
 class Query_expression;
 class Select_lex_visitor;
 class Sql_cmd;
@@ -2266,6 +2267,9 @@ class Query_block : public Query_term {
 
   /// True when semi-join pull-out processing is complete
   bool sj_pullout_done{false};
+
+  /// Last eligible single-table UPDATE or DELETE range on this block's arena.
+  Unique_point_plan *sp_unique_point_plan{nullptr};
 
   /// Used by nested scalar_to_derived transformations
   bool m_was_implicitly_grouped{false};
