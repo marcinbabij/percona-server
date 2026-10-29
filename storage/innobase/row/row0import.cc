@@ -2027,8 +2027,7 @@ dberr_t row_import::adjust_instant_metadata_in_taregt_table(
       index->create_fields_array();
       index->create_nullables(m_table->current_row_version);
     }
-    index->rec_cache.offsets = nullptr;
-    index->rec_cache.nullable_cols = 0;
+    index->rec_cache = {};
   }
 
   /* FIXME: Force to discard the table, in case of any rollback later. */
@@ -2166,8 +2165,7 @@ dberr_t row_import::set_instant_info(THD *thd,
       index->instant_cols = true;
       index->set_instant_nullable(m_n_instant_nullable);
     }
-    index->rec_cache.offsets = nullptr;
-    index->rec_cache.nullable_cols = 0;
+    index->rec_cache = {};
   }
 
   /* FIXME: Force to discard the table, in case of any rollback later. */

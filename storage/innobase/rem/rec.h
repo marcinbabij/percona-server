@@ -1098,6 +1098,46 @@ static inline enum REC_INSERT_STATE rec_init_null_and_len_comp(
   return (rec_insert_state);
 }
 
+/** Decode ordinary compact fields in physical order. The length cursor moves
+back over the length bytes. The visitor receives each end offset and its
+record flags. A caller that needs only the total size can discard the ends. */
+template <bool nullable, typename Save>
+inline size_t rec_walk_comp_layout(const uint16_t *layout, size_t fields,
+                                   const byte *nulls, const byte *&lens,
+                                   Save save) {
+  size_t offset = 0;
+  unsigned mask = 1;
+  for (size_t i = 0; i < fields; ++i) {
+    const uint16_t entry = layout[i];
+    if (nullable && (entry & REC_LAYOUT_NULLABLE)) {
+      if (mask == 0x100) {
+        --nulls;
+        mask = 1;
+      }
+      const bool is_null = (*nulls & mask) != 0;
+      mask <<= 1;
+      if (is_null) {
+        save(i, offset | REC_OFFS_SQL_NULL);
+        continue;
+      }
+    }
+
+    size_t length = entry & REC_LAYOUT_FIXED_LEN_MASK;
+    bool external = false;
+    if (length == 0) {
+      length = *lens--;
+      if ((entry & REC_LAYOUT_BIG_COL) && (length & 0x80)) {
+        length = (length << 8) | *lens--;
+        external = (length & 0x4000) != 0;
+        length &= 0x3fff;
+      }
+    }
+    offset += length;
+    save(i, offset | (external ? REC_OFFS_EXTERNAL : 0));
+  }
+  return offset;
+}
+
 /** Determine the offset to each field in a leaf-page record in
 ROW_FORMAT=COMPACT.  This is a special case of rec_init_offsets() and
 rec_get_offsets().
@@ -1149,6 +1189,36 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
         ut_ad(row_version == INVALID_ROW_VERSION);
       }
     }
+  }
+
+  const uint16_t *const layout = index->rec_cache.layout;
+
+#ifdef UNIV_DEBUG
+  /* Offsets computed from index->rec_cache.layout, to be compared with the
+  ones computed from the field and column objects. */
+  std::vector<ulint> layout_offsets;
+#endif /* UNIV_DEBUG */
+
+  /* A layout exists for compact tables only, whose temp records are handled
+  as ordinary ones by now. */
+  if (rec_insert_state == INSERTED_INTO_TABLE_WITH_NO_INSTANT_NO_VERSION &&
+      layout != nullptr) {
+    const auto n = rec_offs_n_fields(offsets);
+    auto *dst = rec_offs_base(offsets);
+    const byte *layout_lens = lens;
+    size_t flags = REC_OFFS_COMPACT;
+    auto save = [&](size_t i, size_t end) {
+      ut_ad(index->is_clustered() || !(end & REC_OFFS_EXTERNAL));
+      dst[i + 1] = end;
+      flags |= end & REC_OFFS_EXTERNAL;
+    };
+    rec_walk_comp_layout<true>(layout, n, nulls, layout_lens, save);
+    dst[0] = (rec - (layout_lens + 1)) | flags;
+#ifdef UNIV_DEBUG
+    layout_offsets.assign(dst, dst + n + 1);
+#else
+    return;
+#endif
   }
 
   /* read the lengths of fields 0..n */
@@ -1287,6 +1357,10 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
   } while (++i < rec_offs_n_fields(offsets));
 
   *rec_offs_base(offsets) = (rec - (lens + 1)) | REC_OFFS_COMPACT | any_ext;
+
+  ut_ad(layout_offsets.empty() ||
+        std::equal(layout_offsets.begin(), layout_offsets.end(),
+                   rec_offs_base(offsets)));
 }
 
 /** The following function is used to test whether the data offsets in the
