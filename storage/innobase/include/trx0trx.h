@@ -852,8 +852,11 @@ struct trx_t {
   uint32_t in_depth; /*!< Track nested TrxInInnoDB
                         count */
 
-  uint32_t in_innodb; /*!< if the thread is executing
-                         in the InnoDB context count > 0. */
+  /** If the thread is executing in the InnoDB context count > 0, plus the
+  TRX_FORCE_ROLLBACK and TRX_FORCE_ROLLBACK_DISABLE flags. The flags are
+  changed under the trx mutex; the count only by the thread that runs the
+  transaction, without the mutex, see TrxInInnoDB::enter(). */
+  std::atomic<uint32_t> in_innodb;
 
   bool abort; /*!< if this flag is set then
               this transaction must abort when
@@ -1685,6 +1688,20 @@ class TrxInInnoDB {
       return;
     }
 
+    /* A high priority transaction sets TRX_FORCE_ROLLBACK under the trx
+    mutex and then waits until the count is 0 before rolling this
+    transaction back, see trx_kill_blocking(). The flag and the count are
+    in one atomic word: either that wait sees this increment, or the
+    increment sees the flag, is undone and waits for the rollback. */
+    const uint32_t old = trx->in_innodb.fetch_add(1);
+
+    if (UNIV_LIKELY(!(old & TRX_FORCE_ROLLBACK))) {
+      ut_ad((old & TRX_FORCE_ROLLBACK_MASK) == 0);
+      return;
+    }
+
+    trx->in_innodb.fetch_sub(1);
+
     trx_mutex_enter(trx);
 
     wait(trx);
@@ -1713,13 +1730,10 @@ class TrxInInnoDB {
       return;
     }
 
-    trx_mutex_enter(trx);
-
     ut_ad((trx->in_innodb & TRX_FORCE_ROLLBACK_MASK) > 0);
 
+    /* No trx mutex: see enter(). */
     --trx->in_innodb;
-
-    trx_mutex_exit(trx);
   }
 
   /*
