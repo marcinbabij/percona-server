@@ -100,6 +100,7 @@ extern uint ibuf_debug;
 #endif /* !UNIV_HOTBACKUP */
 #include "mach0data.h"
 #include "mem0mem.h"
+#include "mtr0log.h"
 #include "os0once.h"
 #include "page0page.h"
 #include "page0zip.h"
@@ -2709,6 +2710,10 @@ dberr_t dict_index_add_to_cache_w_vcol(dict_table_t *table, dict_index_t *index,
       !(new_index->is_clustered() &&
         (table->has_instant_cols() || table->has_row_versions()))) {
     dict_index_build_rec_layout(new_index);
+  }
+
+  if (dict_table_is_comp(table) && !dict_index_is_spatial(index)) {
+    mlog_prepare_index_field_lens(new_index);
   }
 
   dict_sys_mutex_enter();
