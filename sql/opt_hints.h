@@ -119,6 +119,8 @@ class Opt_hints_map {
   bool is_specified(opt_hints_enum type_arg) const {
     return hints_specified.is_set(type_arg);
   }
+  /// @return true if no hint is specified
+  bool is_empty() const { return hints_specified.is_clear_all(); }
   /**
      Set switch value and set hint into specified state.
 
@@ -275,6 +277,13 @@ class Opt_hints {
   }
 
   void register_child(Opt_hints *hint_arg) { child_array.push_back(hint_arg); }
+
+  /**
+    @return true if neither this object nor a lower level object (e.g. a
+    table or index of a query block) has a hint. The parser creates the
+    objects of the global and query block levels for every query.
+  */
+  bool is_empty() const { return hints_map.is_empty() && child_array.empty(); }
 
   /**
     Returns pointer to complex hint for a given type.

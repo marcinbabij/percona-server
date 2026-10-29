@@ -77,6 +77,7 @@
 #include "sql/handler.h"
 #include "sql/intrusive_list_iterator.h"
 #include "sql/item.h"
+#include "sql/item_cmpfunc.h"
 #include "sql/item_func.h"
 #include "sql/item_json_func.h"
 #include "sql/item_subselect.h"
@@ -99,6 +100,7 @@
 #include "sql/opt_trace.h"
 #include "sql/opt_trace_context.h"
 #include "sql/parse_tree_node_base.h"
+#include "sql/protocol.h"
 #include "sql/query_options.h"
 #include "sql/query_result.h"
 #include "sql/range_optimizer/path_helpers.h"
@@ -1119,6 +1121,344 @@ void notify_plugins_after_select(THD *thd, const Sql_cmd *cmd) {
   a single query block and one for query expressions containing multiple
   query blocks combined with UNION.
 */
+
+namespace {
+
+/**
+  Checks whether an integer value fits into an integer field, so that it can be
+  stored there without a conversion or a warning.
+
+  @param field          integer field
+  @param value          the value
+  @param value_unsigned whether value is unsigned
+
+  @returns true if the field can hold the value
+*/
+bool int_value_fits_field(const Field *field, longlong value,
+                          bool value_unsigned) {
+  const uint bits = 8 * field->pack_length();
+  if (field->is_unsigned()) {
+    if (!value_unsigned && value < 0) return false;
+    return bits >= 64 || static_cast<ulonglong>(value) < (1ULL << bits);
+  }
+  if (value_unsigned) {
+    return static_cast<ulonglong>(value) <=
+           (bits >= 64 ? static_cast<ulonglong>(LLONG_MAX)
+                       : (1ULL << (bits - 1)) - 1);
+  }
+  if (bits >= 64) return true;
+  const longlong max = static_cast<longlong>((1ULL << (bits - 1)) - 1);
+  return value >= -max - 1 && value <= max;
+}
+
+bool is_int_field_type(enum_field_types type) {
+  switch (type) {
+    case MYSQL_TYPE_TINY:
+    case MYSQL_TYPE_SHORT:
+    case MYSQL_TYPE_INT24:
+    case MYSQL_TYPE_LONG:
+    case MYSQL_TYPE_LONGLONG:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+  A SELECT ... INTO of a stored program that reads one row of one InnoDB table
+  by its full primary key, bound to integer values: see
+  find_sp_point_select().
+*/
+struct Sp_point_select {
+  TABLE *table;
+  Query_dumpvar *result;
+  /// The value of each primary key part, in key part order.
+  Item *values[MAX_REF_PARTS];
+};
+
+/**
+  Matches "column = value" with an integer column of the table and an integer
+  stored program variable or literal.
+
+  @param cond   condition
+  @param table  the table of the column
+  @param[out] field  the column
+  @param[out] value  the value
+
+  @returns true if cond has this form
+*/
+bool match_int_column_equality(Item *cond, const TABLE *table, Field **field,
+                               Item **value) {
+  if (cond->type() != Item::FUNC_ITEM ||
+      down_cast<Item_func *>(cond)->functype() != Item_func::EQ_FUNC) {
+    return false;
+  }
+  Item **args = down_cast<Item_func *>(cond)->arguments();
+  for (int i = 0; i < 2; ++i) {
+    Item *column = args[i];
+    Item *other = args[1 - i];
+    if (column->type() != Item::FIELD_ITEM) continue;
+    Field *f = down_cast<Item_field *>(column)->field;
+    if (f == nullptr || f->table != table || !is_int_field_type(f->type())) {
+      continue;
+    }
+    if ((other->type() != Item::ROUTINE_FIELD_ITEM &&
+         other->type() != Item::INT_ITEM) ||
+        other->result_type() != INT_RESULT ||
+        !is_int_field_type(other->data_type())) {
+      return false;
+    }
+    *field = f;
+    *value = other;
+    return true;
+  }
+  return false;
+}
+
+/**
+  Finds whether a SELECT of a stored program can be executed by a single
+  primary key lookup instead of the optimizer and the iterator executor. That
+  is the case for
+
+    SELECT column, ... INTO variable, ... FROM t
+    WHERE pk_part_1 = value_1 AND ... AND pk_part_n = value_n
+
+  where t is a non-partitioned InnoDB table without virtual generated columns,
+  every primary key part is a NOT NULL integer column compared with an integer
+  stored program variable or literal, and the statement has no other clauses,
+  query block or table hints, locking options or subqueries. (The parser
+  creates LEX::opt_hints_global and Query_block::opt_hints_qb for every
+  query; only hints actually specified matter, and global ones do not change
+  how the row is read.) For such a statement the optimizer
+  reads the row as a constant table and the executor only sends it.
+
+  @param thd     thread
+  @param lex     the statement
+  @param[out] ps the table, result and key values
+
+  @returns true if the statement qualifies
+*/
+bool find_sp_point_select(THD *thd, LEX *lex, Sp_point_select *ps) {
+  if (thd->sp_runtime_ctx == nullptr || lex->is_explain() ||
+      thd->opt_trace.is_started() || lex->using_secondary_engine() ||
+      thd->secondary_engine_optimization() ==
+          Secondary_engine_optimization::SECONDARY) {
+    return false;
+  }
+  Query_expression *const unit = lex->unit;
+  if (!unit->is_simple()) return false;
+  Query_block *const qb = unit->first_query_block();
+  if (qb->leaf_table_count != 1 || qb->is_grouped() || qb->is_ordered() ||
+      qb->having_cond() != nullptr || qb->has_windows() || qb->has_limit() ||
+      qb->offset_limit != nullptr || qb->get_limit(thd) == 0 ||
+      qb->first_inner_query_expression() != nullptr ||
+      (qb->opt_hints_qb != nullptr && !qb->opt_hints_qb->is_empty()) ||
+      qb->has_ft_funcs() ||
+      (qb->active_options() & (SELECT_DISTINCT | OPTION_FOUND_ROWS |
+                               OPTION_BUFFER_RESULT | SELECT_NO_UNLOCK)) != 0) {
+    return false;
+  }
+
+  ps->result = dynamic_cast<Query_dumpvar *>(unit->query_result());
+  if (ps->result == nullptr) return false;
+
+  Table_ref *const tr = qb->leaf_tables;
+  TABLE *const table = tr->table;
+  if (table == nullptr || !tr->is_base_table() || tr->outer_join ||
+      tr->join_cond() != nullptr || tr->index_hints != nullptr ||
+      tr->opt_hints_table != nullptr ||
+      tr->lock_descriptor().action != THR_DEFAULT ||
+      table->file->ht->db_type != DB_TYPE_INNODB ||
+      table->part_info != nullptr || table->vfield != nullptr ||
+      table->s->tmp_table != NO_TMP_TABLE || table->s->primary_key == MAX_KEY) {
+    return false;
+  }
+
+  /* Only plain columns of the table are selected. */
+  for (Item *item : VisibleFields(qb->fields)) {
+    if (item->type() != Item::FIELD_ITEM ||
+        down_cast<Item_field *>(item)->field == nullptr ||
+        down_cast<Item_field *>(item)->field->table != table) {
+      return false;
+    }
+  }
+
+  const KEY *const key = &table->key_info[table->s->primary_key];
+  const uint n_parts = key->user_defined_key_parts;
+  if (n_parts > MAX_REF_PARTS) return false;
+  for (uint i = 0; i < n_parts; ++i) {
+    const KEY_PART_INFO *part = &key->key_part[i];
+    if (!is_int_field_type(part->field->type()) || part->field->is_nullable() ||
+        part->length != part->field->key_length()) {
+      return false;
+    }
+    ps->values[i] = nullptr;
+  }
+
+  /* The condition is a conjunction of one equality per primary key part. */
+  Item *const where = qb->where_cond();
+  if (where == nullptr) return false;
+  List<Item> *conds = nullptr;
+  if (where->type() == Item::COND_ITEM) {
+    if (down_cast<Item_cond *>(where)->functype() != Item_func::COND_AND_FUNC) {
+      return false;
+    }
+    conds = down_cast<Item_cond *>(where)->argument_list();
+    if (conds->size() != n_parts) return false;
+  } else if (n_parts != 1) {
+    return false;
+  }
+
+  auto bind_part = [&](Item *cond) {
+    Field *field;
+    Item *value;
+    if (!match_int_column_equality(cond, table, &field, &value)) return false;
+    for (uint i = 0; i < n_parts; ++i) {
+      if (key->key_part[i].field->field_index() == field->field_index()) {
+        if (ps->values[i] != nullptr) return false;
+        ps->values[i] = value;
+        return true;
+      }
+    }
+    return false;
+  };
+  if (conds != nullptr) {
+    for (Item &cond : *conds) {
+      if (!bind_part(&cond)) return false;
+    }
+  } else if (!bind_part(where)) {
+    return false;
+  }
+
+  ps->table = table;
+  return true;
+}
+
+/**
+  Executes a statement found by find_sp_point_select() as the optimizer and
+  the executor would: the row is read as a constant table by an exact lookup
+  on the primary key, its columns are assigned to the variables, and no row
+  or an out-of-range key value (which cannot match) gives the "no data"
+  warning.
+
+  @param thd  thread
+  @param lex  the statement
+  @param ps   the table, result and key values
+
+  @returns true on error
+*/
+bool execute_sp_point_select(THD *thd, LEX *lex, const Sp_point_select &ps) {
+  TABLE *const table = ps.table;
+  const uint keynr = table->s->primary_key;
+  const KEY *const key = &table->key_info[keynr];
+  const uint n_parts = key->user_defined_key_parts;
+
+  THD_STAGE_INFO(thd, stage_executing);
+  DEBUG_SYNC(thd, "before_join_exec");
+
+  /* Build the key as construct_lookup() would; a NULL or a value out of the
+  range of its column matches no row. The image of a NOT NULL integer key part
+  is the little-endian value in the column's length, as in the record. */
+  uchar key_buff[MAX_KEY_LENGTH];
+  uchar *key_pos = key_buff;
+  bool impossible = false;
+  for (uint i = 0; i < n_parts; ++i) {
+    const KEY_PART_INFO *const part = &key->key_part[i];
+    Item *const value = ps.values[i];
+    const longlong v = value->val_int();
+    if (thd->is_error()) return true;
+    if (value->null_value ||
+        !int_value_fits_field(part->field, v, value->unsigned_flag)) {
+      impossible = true;
+      break;
+    }
+    assert(part->store_length == part->length &&
+           part->length == part->field->pack_length());
+    switch (part->length) {
+      case 1:
+        *key_pos = static_cast<uchar>(v);
+        break;
+      case 2:
+        int2store(key_pos, static_cast<uint16>(v));
+        break;
+      case 3:
+        int3store(key_pos, static_cast<uint32>(v));
+        break;
+      case 4:
+        int4store(key_pos, static_cast<uint32>(v));
+        break;
+      default:
+        assert(part->length == 8);
+        int8store(key_pos, static_cast<ulonglong>(v));
+        break;
+    }
+    key_pos += part->store_length;
+  }
+
+  int error = HA_ERR_KEY_NOT_FOUND;
+  if (!impossible) {
+    assert(static_cast<uint>(key_pos - key_buff) == key->key_length);
+
+    /* As join_read_const_table(): read only the index if it covers the
+    selected columns and the read does not lock for writing. */
+    if (!table->key_read && table->covering_keys.is_set(keynr) &&
+        !table->no_keyread &&
+        static_cast<int>(table->reginfo.lock_type) <=
+            static_cast<int>(TL_READ_HIGH_PRIORITY)) {
+      table->set_keyread(true);
+    }
+    error = table->file->ha_index_init(keynr, false);
+    if (error == 0) {
+      error = table->file->ha_index_read_map(table->record[0], key_buff,
+                                             make_prev_keypart_map(n_parts),
+                                             HA_READ_KEY_EXACT);
+      const int end_error = table->file->ha_index_end();
+      if (error == 0) error = end_error;
+    }
+    table->set_keyread(false);
+  }
+
+  if (error != 0 && error != HA_ERR_KEY_NOT_FOUND &&
+      error != HA_ERR_END_OF_FILE) {
+    report_handler_error(table, error);
+    return true;
+  }
+  const bool found = error == 0;
+
+  lex->set_exec_completed();
+  Query_result *const result = ps.result;
+  if (result->start_execution(thd)) return true;
+  /* The unit is not optimized, so take the select list of its only query
+  block (Query_expression::get_field_list() requires an optimized unit). */
+  mem_root_deque<Item *> *const fields =
+      &lex->unit->first_query_block()->fields;
+  if (result->send_result_set_metadata(
+          thd, *fields, Protocol::SEND_NUM_ROWS | Protocol::SEND_EOF)) {
+    return true;
+  }
+  thd->get_stmt_da()->reset_current_row_for_condition();
+  if (found) {
+    /* The row of a constant table is counted as examined when it is sent. */
+    thd->inc_examined_row_count(1);
+    if (result->send_data(thd, *fields)) return true;
+    thd->get_stmt_da()->inc_current_row_for_condition();
+  }
+  thd->current_found_rows = found ? 1 : 0;
+  if (result->send_eof(thd)) return true;
+
+  notify_plugins_after_select(thd, lex->m_sql_cmd);
+  return false;
+}
+
+}  // namespace
+
+bool Sql_cmd_select::execute_inner(THD *thd) {
+  Sp_point_select ps;
+  if (find_sp_point_select(thd, lex, &ps)) {
+    return execute_sp_point_select(thd, lex, ps);
+  }
+  return Sql_cmd_dml::execute_inner(thd);
+}
 
 bool Sql_cmd_dml::execute_inner(THD *thd) {
   Query_expression *unit = lex->unit;
