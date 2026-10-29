@@ -2997,9 +2997,17 @@ bool sp_head::execute_procedure(THD *thd, mem_root_deque<Item *> *args) {
   }
 
   if (!parent_sp_runtime_ctx) {
-    // Create a temporary old context. We need it to pass OUT-parameter values.
+    /*
+      Create a temporary old context. We need it to pass OUT-parameter values.
+      Its variables are never accessed: the arguments of a CALL that is not
+      inside a stored program cannot refer to stored program variables, and
+      Settable_routine_parameter::set_value() uses the context only for
+      Item_splocal. So do not create a table and items for the variables of
+      the procedure, which would cost as much as those of the procedure's
+      own context.
+    */
     parent_sp_runtime_ctx =
-        sp_rcontext::create(thd, m_root_parsing_ctx, nullptr);
+        sp_rcontext::create(thd, m_root_parsing_ctx, nullptr, false);
 
     if (!parent_sp_runtime_ctx) return true;
 

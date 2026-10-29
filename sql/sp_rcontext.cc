@@ -80,14 +80,15 @@ sp_rcontext::~sp_rcontext() {
 }
 
 sp_rcontext *sp_rcontext::create(THD *thd, const sp_pcontext *root_parsing_ctx,
-                                 Field *return_value_fld) {
+                                 Field *return_value_fld, bool with_variables) {
   sp_rcontext *ctx = new (thd->mem_root)
       sp_rcontext(root_parsing_ctx, return_value_fld, thd->in_sub_stmt);
 
   if (!ctx) return nullptr;
 
-  if (ctx->alloc_arrays(thd) || ctx->init_var_table(thd) ||
-      ctx->init_var_items(thd)) {
+  if (ctx->alloc_arrays(thd) ||
+      (with_variables &&
+       (ctx->init_var_table(thd) || ctx->init_var_items(thd)))) {
     ::destroy_at(ctx);
     return nullptr;
   }
