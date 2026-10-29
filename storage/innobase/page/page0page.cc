@@ -456,6 +456,111 @@ void page_create_empty(buf_block_t *block, dict_index_t *index, mtr_t *mtr) {
   }
 }
 
+/** Inserts the records from rec onward after cur2, one by one.
+@param[in]      cur2    record on the page to copy to
+@param[in]      rec     first record to copy, not the infimum
+@param[in]      index   record descriptor
+@param[in]      mtr     mini-transaction */
+static void page_copy_rec_list_end_insert(rec_t *cur2, const rec_t *rec,
+                                          dict_index_t *index, mtr_t *mtr) {
+  mem_heap_t *heap = nullptr;
+  ulint offsets_[REC_OFFS_NORMAL_SIZE];
+  ulint *offsets = offsets_;
+  rec_offs_init(offsets_);
+
+  for (; !page_rec_is_supremum(rec); rec = page_rec_get_next_const(rec)) {
+    offsets = rec_get_offsets(rec, index, offsets, ULINT_UNDEFINED,
+                              UT_LOCATION_HERE, &heap);
+    rec_t *ins_rec = page_cur_insert_rec_low(cur2, index, rec, offsets, mtr);
+    if (UNIV_UNLIKELY(!ins_rec)) {
+      ib::fatal(UT_LOCATION_HERE, ER_IB_MSG_862)
+          << "Rec offset " << page_offset(rec) << ", cur2 offset "
+          << page_offset(cur2);
+    }
+
+    cur2 = ins_rec;
+  }
+
+  if (UNIV_LIKELY_NULL(heap)) {
+    mem_heap_free(heap);
+  }
+}
+
+/** Appends the records from rec onward to an empty compact page that does not
+have a PAGE_LAST_INSERT, leaving the same bytes on the page as
+page_copy_rec_list_end_insert() after its infimum does when no redo is
+written: the records are stored one after another from the start of the heap,
+in the same order and with the same heap numbers, the directory slots are split
+in the same way and the page header fields are the same. It only skips the work
+that is not needed for this case: looking for space in the free list, finding
+the slot that owns the supremum and the insert direction bookkeeping.
+@param[in,out]  new_page        empty compact index page
+@param[in]      rec             first record to copy, not the infimum
+@param[in]      index           record descriptor, not a spatial index */
+static void page_copy_rec_list_end_append_comp(page_t *new_page,
+                                               const rec_t *rec,
+                                               dict_index_t *index) {
+  ut_ad(page_is_comp(new_page));
+  ut_ad(!dict_index_is_spatial(index));
+  ut_ad(page_dir_get_n_heap(new_page) == PAGE_HEAP_NO_USER_LOW);
+  ut_ad(page_header_get_ptr(new_page, PAGE_LAST_INSERT) == nullptr);
+
+  mem_heap_t *heap = nullptr;
+  ulint offsets_[REC_OFFS_NORMAL_SIZE];
+  ulint *offsets = offsets_;
+  rec_offs_init(offsets_);
+
+  rec_t *const supremum = page_get_supremum_rec(new_page);
+  rec_t *prev_rec = page_get_infimum_rec(new_page);
+  ulint n_recs = 0;
+
+  for (; !page_rec_is_supremum(rec); rec = page_rec_get_next_const(rec)) {
+    offsets = rec_get_offsets(rec, index, offsets, ULINT_UNDEFINED,
+                              UT_LOCATION_HERE, &heap);
+    ulint heap_no;
+    byte *buf = page_mem_alloc_heap(new_page, nullptr, rec_offs_size(offsets),
+                                    &heap_no);
+    if (UNIV_UNLIKELY(buf == nullptr)) {
+      ib::fatal(UT_LOCATION_HERE, ER_IB_MSG_862)
+          << "Rec offset " << page_offset(rec) << ", cur2 offset "
+          << page_offset(prev_rec);
+    }
+
+    rec_t *ins_rec = rec_copy(buf, rec, offsets);
+    page_rec_set_next(ins_rec, supremum);
+    page_rec_set_next(prev_rec, ins_rec);
+    rec_set_n_owned_new(ins_rec, nullptr, 0);
+    rec_set_heap_no_new(ins_rec, heap_no);
+
+    /* The supremum owns the appended record. Its slot is the last one; it is
+    split as page_cur_insert_rec_low() does when it would own too many. */
+    const ulint n_owned = rec_get_n_owned_new(supremum);
+    rec_set_n_owned_new(supremum, nullptr, n_owned + 1);
+    if (UNIV_UNLIKELY(n_owned == PAGE_DIR_SLOT_MAX_N_OWNED)) {
+      page_dir_split_slot(new_page, nullptr,
+                          page_dir_get_n_slots(new_page) - 1);
+    }
+
+    prev_rec = ins_rec;
+    ++n_recs;
+  }
+
+  if (n_recs > 0) {
+    /* page_cur_insert_rec_low() sets no direction for the first record and
+    then counts every further record as inserted to the right of the last
+    one. */
+    page_header_set_field(new_page, nullptr, PAGE_N_RECS, n_recs);
+    page_header_set_field(new_page, nullptr, PAGE_DIRECTION,
+                          n_recs == 1 ? PAGE_NO_DIRECTION : PAGE_RIGHT);
+    page_header_set_field(new_page, nullptr, PAGE_N_DIRECTION, n_recs - 1);
+    page_header_set_ptr(new_page, nullptr, PAGE_LAST_INSERT, prev_rec);
+  }
+
+  if (UNIV_LIKELY_NULL(heap)) {
+    mem_heap_free(heap);
+  }
+}
+
 /** Differs from page_copy_rec_list_end, because this function does not
  touch the lock table and max trx id on page or compress the page.
 
@@ -472,11 +577,6 @@ void page_copy_rec_list_end_no_locks(
 {
   page_t *new_page = buf_block_get_frame(new_block);
   page_cur_t cur1;
-  rec_t *cur2;
-  mem_heap_t *heap = nullptr;
-  ulint offsets_[REC_OFFS_NORMAL_SIZE];
-  ulint *offsets = offsets_;
-  rec_offs_init(offsets_);
 
   page_cur_position(rec, block, &cur1);
 
@@ -489,30 +589,37 @@ void page_copy_rec_list_end_no_locks(
   ut_a(mach_read_from_2(new_page + UNIV_PAGE_SIZE - 10) ==
        (ulint)(page_is_comp(new_page) ? PAGE_NEW_INFIMUM : PAGE_OLD_INFIMUM));
 
-  cur2 = page_get_infimum_rec(buf_block_get_frame(new_block));
+  rec_t *cur2 = page_get_infimum_rec(buf_block_get_frame(new_block));
 
   /* Copy records from the original page to the new page */
 
-  while (!page_cur_is_after_last(&cur1)) {
-    rec_t *cur1_rec = page_cur_get_rec(&cur1);
-    rec_t *ins_rec;
-    offsets = rec_get_offsets(cur1_rec, index, offsets, ULINT_UNDEFINED,
-                              UT_LOCATION_HERE, &heap);
-    ins_rec = page_cur_insert_rec_low(cur2, index, cur1_rec, offsets, mtr);
-    if (UNIV_UNLIKELY(!ins_rec)) {
-      ib::fatal(UT_LOCATION_HERE, ER_IB_MSG_862)
-          << "Rec offset " << page_offset(rec) << ", cur1 offset "
-          << page_offset(page_cur_get_rec(&cur1)) << ", cur2 offset "
-          << page_offset(cur2);
-    }
-
-    page_cur_move_to_next(&cur1);
-    cur2 = ins_rec;
+  if (page_is_comp(new_page) && !dict_index_is_spatial(index) &&
+      mtr_get_log_mode(mtr) == MTR_LOG_NONE &&
+      page_dir_get_n_heap(new_page) == PAGE_HEAP_NO_USER_LOW &&
+      page_header_get_ptr(new_page, PAGE_LAST_INSERT) == nullptr) {
+    /* An empty page that is filled without redo log, as page reorganize
+    does: the records are appended. */
+    ut_ad(mach_read_from_8(new_page + PAGE_HEADER + PAGE_INDEX_ID) ==
+              index->id ||
+          mtr->is_inside_ibuf());
+#ifdef UNIV_DEBUG
+    /* Check that the generic insert would leave the same page. */
+    auto expected = static_cast<page_t *>(
+        ut::aligned_alloc(UNIV_PAGE_SIZE, UNIV_PAGE_SIZE));
+    memcpy(expected, new_page, UNIV_PAGE_SIZE);
+    page_copy_rec_list_end_insert(page_get_infimum_rec(expected),
+                                  page_cur_get_rec(&cur1), index, mtr);
+#endif /* UNIV_DEBUG */
+    page_copy_rec_list_end_append_comp(new_page, page_cur_get_rec(&cur1),
+                                       index);
+#ifdef UNIV_DEBUG
+    ut_a(!memcmp(expected, new_page, UNIV_PAGE_SIZE));
+    ut::aligned_free(expected);
+#endif /* UNIV_DEBUG */
+    return;
   }
 
-  if (UNIV_LIKELY_NULL(heap)) {
-    mem_heap_free(heap);
-  }
+  page_copy_rec_list_end_insert(cur2, page_cur_get_rec(&cur1), index, mtr);
 }
 
 #ifndef UNIV_HOTBACKUP
