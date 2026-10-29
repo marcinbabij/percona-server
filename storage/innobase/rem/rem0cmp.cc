@@ -681,9 +681,24 @@ int cmp_dtuple_rec_with_match_low(const dtuple_t *dtuple, const rec_t *rec,
 
     int ret{};
 
-    if (dfield_is_multi_value(dtuple_field) &&
-        (dtuple_f_len == UNIV_MULTI_VALUE_ARRAY_MARKER ||
-         dtuple_f_len == UNIV_NO_INDEX_VALUE)) {
+    if (type->mtype == DATA_INT && dtuple_f_len == rec_f_len &&
+        (dtuple_f_len == 4 || dtuple_f_len == 8) &&
+        !dfield_is_multi_value(dtuple_field)) {
+      /* Integers are stored big-endian, signed ones with the sign bit
+      flipped, so equal-length values compare as unsigned numbers. This
+      is the common case of B-tree searches; avoid calling cmp_data(). */
+      const uint64_t a = dtuple_f_len == 4 ? mach_read_from_4(dtuple_b_ptr)
+                                           : mach_read_from_8(dtuple_b_ptr);
+      const uint64_t b = dtuple_f_len == 4 ? mach_read_from_4(rec_b_ptr)
+                                           : mach_read_from_8(rec_b_ptr);
+      ret = (a > b) - (a < b);
+
+      if (!dict_index_is_ibuf(index) && !index->get_field(i)->is_ascending) {
+        ret = -ret;
+      }
+    } else if (dfield_is_multi_value(dtuple_field) &&
+               (dtuple_f_len == UNIV_MULTI_VALUE_ARRAY_MARKER ||
+                dtuple_f_len == UNIV_NO_INDEX_VALUE)) {
       /* If it's the value parsed from the array, or NULL, then
       the calculation can be done in a normal way in the else branch */
       ut_ad(index->is_multi_value());
