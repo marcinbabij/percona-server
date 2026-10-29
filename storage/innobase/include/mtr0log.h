@@ -227,6 +227,13 @@ bool mlog_open_and_write_index(mtr_t *mtr, const byte *rec,
                                const dict_index_t *index, mlog_id_t type,
                                size_t size, byte *&log_ptr);
 
+/** Prepares dict_index_t::log_field_lens: the field lengths that
+mlog_open_and_write_index() writes for the index when the table has no row
+versions, so that they can be copied instead of computed for every record.
+@param[in,out]  index   index of a compact table, not a spatial index, whose
+                        fields will not change */
+void mlog_prepare_index_field_lens(dict_index_t *index);
+
 /** Parses a log record written by mlog_open_and_write_index.
 @param[in]  ptr      buffer
 @param[in]  end_ptr  buffer end

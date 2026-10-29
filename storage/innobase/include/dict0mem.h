@@ -1272,6 +1272,12 @@ struct dict_index_t {
   if table is accessible to multiple-threads. */
   rec_cache_t rec_cache;
 
+  /** The field lengths that mlog_open_and_write_index() writes for this index
+  when the table has no row versions: 2 bytes per field, as many as
+  dict_index_get_n_fields(). nullptr when they are not prepared; see
+  mlog_prepare_index_field_lens(). */
+  const byte *log_field_lens;
+
   /** Node sequence number for RTree */
   rtr_ssn_t rtr_ssn;
 

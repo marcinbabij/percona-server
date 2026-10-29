@@ -584,6 +584,40 @@ static bool close_and_reopen_log(byte *&log_ptr, const byte *&log_start,
   return true;
 }
 
+/** Computes the length information of an index field as written to the redo
+log by mlog_open_and_write_index().
+@param[in]  field   index field
+@return the 2-byte length information */
+static uint16_t log_index_field_len(const dict_field_t *field) {
+  const dict_col_t *col = field->col;
+  ulint len = field->fixed_len;
+  ut_ad(len < 0x7fff);
+
+  if (len == 0 && (DATA_BIG_COL(col))) {
+    /* variable-length field with maximum length > 255 */
+    len = 0x7fff;
+  }
+
+  if (col->prtype & DATA_NOT_NULL) {
+    len |= 0x8000;
+  }
+
+  return static_cast<uint16_t>(len);
+}
+
+void mlog_prepare_index_field_lens(dict_index_t *index) {
+  ut_ad(dict_table_is_comp(index->table));
+  ut_ad(!dict_index_is_spatial(index));
+  ut_ad(index->log_field_lens == nullptr);
+
+  const ulint n = dict_index_get_n_fields(index);
+  byte *lens = static_cast<byte *>(mem_heap_alloc(index->heap, 2 * n));
+  for (ulint i = 0; i < n; i++) {
+    mach_write_to_2(lens + 2 * i, log_index_field_len(index->get_field(i)));
+  }
+  index->log_field_lens = lens;
+}
+
 template <typename F>
 /** Log index field len info.
 @param[in]  index         index
@@ -600,23 +634,12 @@ static bool log_index_fields(const dict_index_t *index, uint16_t n,
   for (size_t i = 0; i < n; i++) {
     dict_field_t *field = index->get_field(i);
     const dict_col_t *col = field->col;
-    ulint len = field->fixed_len;
-    ut_ad(len < 0x7fff);
-
-    if (len == 0 && (DATA_BIG_COL(col))) {
-      /* variable-length field with maximum length > 255 */
-      len = 0x7fff;
-    }
-
-    if (col->prtype & DATA_NOT_NULL) {
-      len |= 0x8000;
-    }
 
     if (!func(2)) {
       return false;
     }
 
-    mach_write_to_2(log_ptr, len);
+    mach_write_to_2(log_ptr, log_index_field_len(field));
     log_ptr += 2;
 
     if (is_versioned) {
@@ -811,7 +834,18 @@ bool mlog_open_and_write_index(mtr_t *mtr, const byte *rec,
   /* List of INSTANT fields to be logged */
   std::vector<dict_field_t *> instant_fields_to_log;
 
-  if (is_comp) {
+  if (is_comp && !is_versioned && index->log_field_lens != nullptr &&
+      n == dict_index_get_n_fields(index) && log_ptr + 2 * n <= log_end) {
+    /* The field lengths do not depend on the record: copy them. */
+#ifdef UNIV_DEBUG
+    for (size_t i = 0; i < n; i++) {
+      ut_a(mach_read_from_2(index->log_field_lens + 2 * i) ==
+           log_index_field_len(index->get_field(i)));
+    }
+#endif /* UNIV_DEBUG */
+    memcpy(log_ptr, index->log_field_lens, 2 * n);
+    log_ptr += 2 * n;
+  } else if (is_comp) {
     /* Write fields info. */
     if (!log_index_fields(index, n, is_versioned, instant_fields_to_log,
                           fields_with_changed_order, log_ptr, f)) {
