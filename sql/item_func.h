@@ -3379,6 +3379,9 @@ class Item_func_set_user_var : public Item_var_func {
   String value;
   my_decimal decimal_buff;
   bool null_item;
+  /// Keep the entry looked up by fix_fields() for update(), see
+  /// keep_entry_after_fix().
+  bool m_keep_entry_after_fix{false};
   union {
     longlong vint;
     double vreal;
@@ -3432,6 +3435,13 @@ class Item_func_set_user_var : public Item_var_func {
   }
 
   bool set_entry(THD *thd, bool create_if_not_exists);
+  /**
+    Let fix_fields() keep the variable entry it looks up, for an item that is
+    fixed and updated within the same statement by the same session, so that
+    update() does not look the variable up again. cleanup() still clears the
+    entry.
+  */
+  void keep_entry_after_fix() { m_keep_entry_after_fix = true; }
   void cleanup() override;
 
  protected:

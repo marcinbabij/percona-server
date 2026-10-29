@@ -6370,7 +6370,7 @@ bool Item_func_set_user_var::fix_fields(THD *thd, Item **ref) {
 
   // This is probably only to get an early validity check on user variable name
   if (set_entry(thd, true)) return true;
-  entry = nullptr;
+  if (!m_keep_entry_after_fix) entry = nullptr;
 
   null_item = (args[0]->type() == NULL_ITEM);
 
@@ -7380,12 +7380,14 @@ bool Item_func_get_user_var::eq_specific(const Item *item) const {
 bool Item_func_get_user_var::set_value(THD *thd, sp_rcontext * /*ctx*/,
                                        Item **it) {
   Item_func_set_user_var *suv = new Item_func_set_user_var(name, *it);
+  if (suv == nullptr) return true;
   /*
     Item_func_set_user_var is not fixed after construction, call
-    fix_fields().
+    fix_fields(). The item is updated right away: let update() use the
+    variable entry found by fix_fields().
   */
-  return (!suv || suv->fix_fields(thd, it) || suv->check(false) ||
-          suv->update());
+  suv->keep_entry_after_fix();
+  return (suv->fix_fields(thd, it) || suv->check(false) || suv->update());
 }
 
 bool Item_user_var_as_out_param::fix_fields(THD *thd, Item **ref) {
