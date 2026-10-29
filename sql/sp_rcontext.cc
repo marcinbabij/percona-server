@@ -66,7 +66,7 @@ sp_rcontext::sp_rcontext(const sp_pcontext *root_parsing_ctx,
       m_ccount(0) {}
 
 sp_rcontext::~sp_rcontext() {
-  if (m_var_table != nullptr) {
+  if (m_var_table != nullptr && m_var_table_owned) {
     free_blobs(m_var_table);
     ::destroy_at(m_var_table);
   }
@@ -80,7 +80,8 @@ sp_rcontext::~sp_rcontext() {
 }
 
 sp_rcontext *sp_rcontext::create(THD *thd, const sp_pcontext *root_parsing_ctx,
-                                 Field *return_value_fld, bool with_variables) {
+                                 Field *return_value_fld, bool with_variables,
+                                 TABLE *var_table) {
   sp_rcontext *ctx = new (thd->mem_root)
       sp_rcontext(root_parsing_ctx, return_value_fld, thd->in_sub_stmt);
 
@@ -88,7 +89,7 @@ sp_rcontext *sp_rcontext::create(THD *thd, const sp_pcontext *root_parsing_ctx,
 
   if (ctx->alloc_arrays(thd) ||
       (with_variables &&
-       (ctx->init_var_table(thd) || ctx->init_var_items(thd)))) {
+       (ctx->init_var_table(thd, var_table) || ctx->init_var_items(thd)))) {
     ::destroy_at(ctx);
     return nullptr;
   }
@@ -113,22 +114,36 @@ bool sp_rcontext::alloc_arrays(THD *thd) {
   return !m_cstack.array() || !m_case_expr_holders.array();
 }
 
-bool sp_rcontext::init_var_table(THD *thd) {
+bool sp_rcontext::create_var_table(THD *thd,
+                                   const sp_pcontext *root_parsing_ctx,
+                                   TABLE **table) {
   List<Create_field> field_def_lst;
 
-  if (!m_root_parsing_ctx->max_var_index()) return false;
+  *table = nullptr;
 
-  m_root_parsing_ctx->retrieve_field_definitions(&field_def_lst);
+  if (!root_parsing_ctx->max_var_index()) return false;
 
-  assert(field_def_lst.elements == m_root_parsing_ctx->max_var_index());
+  root_parsing_ctx->retrieve_field_definitions(&field_def_lst);
 
-  if (!(m_var_table = create_tmp_table_from_fields(thd, field_def_lst)))
-    return true;
+  assert(field_def_lst.elements == root_parsing_ctx->max_var_index());
 
-  m_var_table->copy_blobs = true;
-  m_var_table->alias = "";
+  if (!(*table = create_tmp_table_from_fields(thd, field_def_lst))) return true;
+
+  (*table)->copy_blobs = true;
+  (*table)->alias = "";
 
   return false;
+}
+
+bool sp_rcontext::init_var_table(THD *thd, TABLE *var_table) {
+  if (var_table != nullptr) {
+    assert(var_table->s->fields == m_root_parsing_ctx->max_var_index());
+    m_var_table = var_table;
+    m_var_table_owned = false;
+    return false;
+  }
+
+  return create_var_table(thd, m_root_parsing_ctx, &m_var_table);
 }
 
 bool sp_rcontext::init_var_items(THD *thd) {

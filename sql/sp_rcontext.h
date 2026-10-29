@@ -87,11 +87,26 @@ class sp_rcontext {
   /// @param with_variables   false to create neither the table nor the items
   ///                         of the variables, for a context whose variables
   ///                         are never accessed.
+  /// @param var_table        table of the variables made by create_var_table()
+  ///                         to use instead of creating one, or nullptr; the
+  ///                         caller keeps owning it.
   ///
   /// @return valid sp_rcontext object or NULL in case of OOM-error.
   static sp_rcontext *create(THD *thd, const sp_pcontext *root_parsing_ctx,
                              Field *return_value_fld,
-                             bool with_variables = true);
+                             bool with_variables = true,
+                             TABLE *var_table = nullptr);
+
+  /// Create the table that stores the variables of a stored program.
+  ///
+  /// @param thd              Thread handle; the table is allocated on its
+  ///                         current mem_root.
+  /// @param root_parsing_ctx Top-level parsing context of the stored program.
+  /// @param[out] table       The table, or nullptr if there are no variables.
+  ///
+  /// @return error flag: false on success, true in case of failure.
+  static bool create_var_table(THD *thd, const sp_pcontext *root_parsing_ctx,
+                               TABLE **table);
 
   ~sp_rcontext();
 
@@ -330,11 +345,12 @@ class sp_rcontext {
   /// Create and initialize a table to store SP-variables.
   ///
   /// param thd Thread handle.
+  /// param var_table table to use instead of creating one, or nullptr.
   ///
   /// @return error flag.
   /// @retval false on success.
   /// @retval true on error.
-  bool init_var_table(THD *thd);
+  bool init_var_table(THD *thd, TABLE *var_table);
 
   /// Create and initialize an Item-adapter (Item_field) for each SP-var field.
   ///
@@ -369,6 +385,9 @@ class sp_rcontext {
 
   /// Virtual table for storing SP-variables.
   TABLE *m_var_table;
+
+  /// false if m_var_table belongs to the caller of create()
+  bool m_var_table_owned{true};
 
   /// Collection of Item_field proxies, each of them points to the
   /// corresponding field in m_var_table.

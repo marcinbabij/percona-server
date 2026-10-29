@@ -504,6 +504,16 @@ class sp_head {
   sp_head *m_first_free_instance;
 
   /**
+    Table of the variables of this procedure, created on main_mem_root by the
+    first execution of this instance and used by the later ones instead of
+    creating a table for every CALL; see execute_procedure().
+  */
+  TABLE *m_var_table{nullptr};
+
+  /// true while an execution of this instance uses m_var_table
+  bool m_var_table_in_use{false};
+
+  /**
     Pointer to the last element in the list of instances of the SP.
     For non-first instance value of this pointer meaningless (point to itself);
   */

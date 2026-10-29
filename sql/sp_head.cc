@@ -1928,6 +1928,12 @@ sp_head::~sp_head() {
     thd->lex = lex;
   }
 
+  assert(!m_var_table_in_use);
+  if (m_var_table != nullptr) {
+    free_blobs(m_var_table);
+    ::destroy_at(m_var_table);
+  }
+
   sp_head::destroy(m_next_cached_sp);
 
   my_service<SERVICE_TYPE(external_program_execution)> service(
@@ -3018,10 +3024,30 @@ bool sp_head::execute_procedure(THD *thd, mem_root_deque<Item *> *args) {
     thd->sp_runtime_ctx->callers_arena = thd;
   }
 
+  /*
+    Use the table of variables of an earlier execution of this instance;
+    recursive calls execute other instances. The values left from the earlier
+    execution are never read: parameters are set from the arguments below and
+    every other variable by its DECLARE.
+  */
+  TABLE *var_table = nullptr;
+  if (!m_var_table_in_use) {
+    if (m_var_table == nullptr) {
+      const Swap_mem_root_guard mem_root_guard(thd, &main_mem_root);
+      if (sp_rcontext::create_var_table(thd, m_root_parsing_ctx,
+                                        &m_var_table)) {
+        m_var_table = nullptr;
+      }
+    }
+    var_table = m_var_table;
+    m_var_table_in_use = var_table != nullptr;
+  }
+
   sp_rcontext *proc_runtime_ctx =
-      sp_rcontext::create(thd, m_root_parsing_ctx, nullptr);
+      sp_rcontext::create(thd, m_root_parsing_ctx, nullptr, true, var_table);
 
   if (proc_runtime_ctx == nullptr) {
+    if (var_table != nullptr) m_var_table_in_use = false;
     thd->sp_runtime_ctx = sp_runtime_ctx_saved;
 
     if (sp_runtime_ctx_saved != nullptr) {
@@ -3200,6 +3226,7 @@ bool sp_head::execute_procedure(THD *thd, mem_root_deque<Item *> *args) {
     ::destroy_at(parent_sp_runtime_ctx);
 
   ::destroy_at(proc_runtime_ctx);
+  if (var_table != nullptr) m_var_table_in_use = false;
   thd->sp_runtime_ctx = sp_runtime_ctx_saved;
   thd->pop_lock_usec(lock_usec_before_sp_exec);
 
