@@ -2489,6 +2489,16 @@ static void row_sel_store_row_id_to_prebuilt(
 }
 
 // clang-format off
+/** MySQL requires the default field image even when its NULL bit is set. */
+static inline void row_sel_store_mysql_null(byte *row, const byte *defaults,
+                                            const mysql_row_templ_t *templ) {
+  ut_ad(templ->mysql_null_bit_mask);
+  UNIV_MEM_ASSERT_RW(defaults + templ->mysql_col_offset, templ->mysql_col_len);
+  row[templ->mysql_null_byte_offset] |= static_cast<byte>(templ->mysql_null_bit_mask);
+  memcpy(row + templ->mysql_col_offset, defaults + templ->mysql_col_offset,
+         templ->mysql_col_len);
+}
+
 /** Convert a field in the Innobase format to a field in the MySQL format.
 @param[out]     mysql_rec       Record in the MySQL format
 @param[in,out]  prebuilt        Prebuilt struct
@@ -2634,17 +2644,7 @@ static void row_sel_store_row_id_to_prebuilt(
     data = rec_get_nth_field_instant(rec, offsets, field_no, index_used, &len);
 
     if (len == UNIV_SQL_NULL) {
-      /* MySQL assumes that the field for an SQL
-      NULL value is set to the default value. */
-      ut_ad(templ->mysql_null_bit_mask);
-
-      UNIV_MEM_ASSERT_RW(prebuilt->default_rec + templ->mysql_col_offset,
-                         templ->mysql_col_len);
-      mysql_rec[templ->mysql_null_byte_offset] |=
-          (byte)templ->mysql_null_bit_mask;
-      memcpy(mysql_rec + templ->mysql_col_offset,
-             (const byte *)prebuilt->default_rec + templ->mysql_col_offset,
-             templ->mysql_col_len);
+      row_sel_store_mysql_null(mysql_rec, prebuilt->default_rec, templ);
       return true;
     }
 
@@ -2817,6 +2817,34 @@ bool row_sel_store_mysql_rec(byte *mysql_rec, row_prebuilt_t *prebuilt,
     row_search_end_range_check(). */
     ut_ad(rec_index->get_field(field_no)->prefix_len == 0 ||
           templ->rec_field_is_prefix);
+
+    /* The common case of row_sel_store_mysql_field(): a field stored in the
+    record, located directly in the offsets array. */
+    if (!clust_templ_for_sec && !rec_index->has_row_versions() &&
+        !DATA_LARGE_MTYPE(templ->type) && !DATA_GEOMETRY_MTYPE(templ->type) &&
+        !(rec_offs_base(offsets)[1 + field_no] &
+          (REC_OFFS_EXTERNAL | REC_OFFS_DEFAULT | REC_OFFS_DROP))) {
+      /* Without row versions the field number is the physical one. */
+      ulint len;
+      const ulint start =
+          rec_get_nth_field_offs(nullptr, offsets, field_no, &len);
+
+      if (len == UNIV_SQL_NULL) {
+        row_sel_store_mysql_null(mysql_rec, prebuilt->default_rec, templ);
+        continue;
+      }
+
+      row_sel_field_store_in_mysql_format(
+          mysql_rec + templ->mysql_col_offset, templ, rec_index, field_no,
+          rec + start, len, &prebuilt->blob_heap, ULINT_UNDEFINED);
+
+      if (templ->mysql_null_bit_mask) {
+        /* It is a nullable column with a non-NULL value */
+        mysql_rec[templ->mysql_null_byte_offset] &=
+            ~(byte)templ->mysql_null_bit_mask;
+      }
+      continue;
+    }
 
     if (clust_templ_for_sec) {
       std::vector<const dict_col_t *>::iterator it;

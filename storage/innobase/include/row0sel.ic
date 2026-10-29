@@ -31,6 +31,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
  Created 12/19/1997 Heikki Tuuri
  *******************************************************/
 
+#include "my_byteorder.h"
 #include "que0que.h"
 
 /** Gets the plan node for the nth table in a join.
@@ -180,6 +181,26 @@ ALWAYS_INLINE void row_sel_field_store_in_mysql_format_func(
     case DATA_INT:
       /* Convert integer data from Innobase to a little-endian
       format, sign bit restored to normal */
+
+      if (len == 4) {
+        uint32_t v = mach_read_from_4(data);
+        if (!templ->is_unsigned) {
+          v ^= 0x80000000U;
+        }
+        int4store(dest, v);
+        ut_ad(mysql_col_len == len);
+        break;
+      }
+
+      if (len == 8) {
+        uint64_t v = mach_read_from_8(data);
+        if (!templ->is_unsigned) {
+          v ^= uint64_t{1} << 63;
+        }
+        int8store(dest, v);
+        ut_ad(mysql_col_len == len);
+        break;
+      }
 
       ptr = dest + len;
 
