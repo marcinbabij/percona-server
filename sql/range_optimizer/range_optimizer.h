@@ -186,6 +186,28 @@ int test_quick_select(THD *thd, MEM_ROOT *return_mem_root,
                       Key_map *needed_reg, bool ignore_table_scan,
                       Query_block *query_block, AccessPath **path);
 
+/**
+  test_quick_select() for a single-table UPDATE or DELETE that is a statement
+  of a stored program. Such a statement is optimized again on every
+  execution. When the range optimizer chose a single-row range on a unique
+  index the last time, and the condition binds every part of that index to
+  an integer value again, the access path is built from the new values
+  without the range analysis; every UNIQUE_POINT_PLAN_REFRESH-th execution
+  runs the full analysis. Debug builds always run it and assert that the
+  result is the same.
+
+  The arguments and the return value are those of test_quick_select(), with
+  prev_tables and read_tables 0 and no index scan order; has_order_by is true
+  if the statement has an ORDER BY clause, which the plan is not kept for.
+*/
+int test_quick_select_sp(THD *thd, MEM_ROOT *return_mem_root,
+                         MEM_ROOT *temp_mem_root, Key_map keys_to_use,
+                         ha_rows limit, bool has_order_by,
+                         bool force_quick_range, TABLE *table,
+                         bool skip_records_in_range, Item *cond,
+                         Key_map *needed_reg, bool ignore_table_scan,
+                         Query_block *query_block, AccessPath **path);
+
 void store_key_image_to_rec(Field *field, uchar *ptr, uint len);
 
 extern String null_string;
