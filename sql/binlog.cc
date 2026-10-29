@@ -8992,7 +8992,10 @@ void THD ::check_and_emit_warning_for_non_composable_engines(
       continue;
     }
     handlerton *engine = table->table->file->ht;
-    std::string engine_name(ha_resolve_storage_engine_name(engine));
+    const char *engine_name_str = ha_resolve_storage_engine_name(engine);
+    // The common case: the engine of the tables written before.
+    if (get_transaction()->tracker.is_known_engine(engine_name_str)) continue;
+    std::string engine_name(engine_name_str);
     std::string database_name(table->db);
     std::string table_name(table->table_name);
     std::string prev_engine_name, prev_database_name, prev_table_name;

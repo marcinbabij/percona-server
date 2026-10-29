@@ -46,6 +46,18 @@ class Engine_combination_tracker {
                     std::string &prev_database_name,
                     std::string &prev_table_name);
 
+  /// This function determines whether the engine is the one already
+  /// registered, for which check_engine() returns false without changing
+  /// anything. Unlike check_engine(), it does not need copies of the names.
+  ///
+  /// @param[in] engine_name current engine name
+  ///
+  /// @retval true if engine is the registered engine
+  /// @retval false otherwise
+  bool is_known_engine(const char *engine_name) const {
+    return std::get<0>(m_known_engine) == engine_name;
+  }
+
   /// This method clear the registered engine in the variable m_known_engine
   void clear_known_engine();
 
