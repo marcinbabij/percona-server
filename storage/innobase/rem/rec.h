@@ -1151,6 +1151,81 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
     }
   }
 
+  const uint16_t *const layout = index->rec_cache.layout;
+
+#ifdef UNIV_DEBUG
+  /* Offsets computed from index->rec_cache.layout, to be compared with the
+  ones computed from the field and column objects. */
+  std::vector<ulint> layout_offsets;
+#endif /* UNIV_DEBUG */
+
+  if (rec_insert_state == INSERTED_INTO_TABLE_WITH_NO_INSTANT_NO_VERSION &&
+      !temp && layout != nullptr) {
+    /* The same computation as in the loop below, for a record whose fields
+    are all present and in index order. */
+    const byte *layout_nulls = nulls;
+    const byte *layout_lens = lens;
+    ulint offs = 0;
+    ulint any_ext = 0;
+    ulint null_mask = 1;
+    const ulint n = rec_offs_n_fields(offsets);
+
+    for (ulint i = 0; i < n; i++) {
+      const uint16_t entry = layout[i];
+      ulint len;
+
+      if (entry & REC_LAYOUT_NULLABLE) {
+        if (UNIV_UNLIKELY(!(byte)null_mask)) {
+          layout_nulls--;
+          null_mask = 1;
+        }
+
+        if (*layout_nulls & null_mask) {
+          null_mask <<= 1;
+          rec_offs_base(offsets)[i + 1] = offs | REC_OFFS_SQL_NULL;
+          continue;
+        }
+        null_mask <<= 1;
+      }
+
+      const ulint fixed_len = entry & REC_LAYOUT_FIXED_LEN_MASK;
+
+      if (fixed_len != 0) {
+        len = offs += fixed_len;
+      } else {
+        len = *layout_lens--;
+
+        if ((entry & REC_LAYOUT_BIG_COL) && (len & 0x80)) {
+          /* 1exxxxxxx xxxxxxxx */
+          len <<= 8;
+          len |= *layout_lens--;
+
+          offs += len & 0x3fff;
+          if (UNIV_UNLIKELY(len & 0x4000)) {
+            ut_ad(index->is_clustered());
+            any_ext = REC_OFFS_EXTERNAL;
+            len = offs | REC_OFFS_EXTERNAL;
+          } else {
+            len = offs;
+          }
+        } else {
+          len = offs += len;
+        }
+      }
+
+      rec_offs_base(offsets)[i + 1] = len;
+    }
+
+    *rec_offs_base(offsets) =
+        (rec - (layout_lens + 1)) | REC_OFFS_COMPACT | any_ext;
+
+#ifdef UNIV_DEBUG
+    layout_offsets.assign(rec_offs_base(offsets), rec_offs_base(offsets) + n + 1);
+#else
+    return;
+#endif /* UNIV_DEBUG */
+  }
+
   /* read the lengths of fields 0..n */
   ulint offs = 0;
   ulint any_ext = 0;
@@ -1287,6 +1362,10 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
   } while (++i < rec_offs_n_fields(offsets));
 
   *rec_offs_base(offsets) = (rec - (lens + 1)) | REC_OFFS_COMPACT | any_ext;
+
+  ut_ad(layout_offsets.empty() ||
+        std::equal(layout_offsets.begin(), layout_offsets.end(),
+                   rec_offs_base(offsets)));
 }
 
 /** The following function is used to test whether the data offsets in the

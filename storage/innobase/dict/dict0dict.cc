@@ -2502,6 +2502,39 @@ static void dict_index_try_cache_rec_offsets(dict_index_t *index) {
   ut_a(index->rec_cache.nullable_cols <= index->n_nullable);
 }
 
+/** Build index->rec_cache.layout, the description of the fields of a leaf
+page record of an index of a ROW_FORMAT=COMPACT or DYNAMIC table, unless the
+index is a clustered index with instant columns or row versions.
+@param[in,out]  index   index whose fields are final */
+static void dict_index_build_rec_layout(dict_index_t *index) {
+  ut_ad(index->rec_cache.layout == nullptr);
+  ut_ad(dict_table_is_comp(index->table));
+  static_assert(REC_LAYOUT_FIXED_LEN_MASK >= DICT_MAX_FIXED_COL_LEN);
+
+  const auto n_fields = index->n_def;
+  auto *const layout = static_cast<uint16_t *>(
+      mem_heap_alloc(index->heap, n_fields * sizeof(uint16_t)));
+
+  for (size_t i = 0; i < n_fields; i++) {
+    const dict_field_t *field = index->get_field(i);
+    const dict_col_t *col = field->col;
+    ut_a(field->fixed_len <= REC_LAYOUT_FIXED_LEN_MASK);
+    uint16_t entry = field->fixed_len;
+
+    if (!(col->prtype & DATA_NOT_NULL)) {
+      entry |= REC_LAYOUT_NULLABLE;
+    }
+
+    if (DATA_BIG_COL(col)) {
+      entry |= REC_LAYOUT_BIG_COL;
+    }
+
+    layout[i] = entry;
+  }
+
+  index->rec_cache.layout = layout;
+}
+
 /** Adds an index to the dictionary cache, with possible indexing newly
 added column.
 @param[in,out]  table   table on which the index is
@@ -2642,6 +2675,14 @@ dberr_t dict_index_add_to_cache_w_vcol(dict_table_t *table, dict_index_t *index,
   } else {
     /* The rules should not prevent caching for intrinsic tables */
     ut_ad(!table->is_intrinsic());
+  }
+
+  /* Only the clustered index can have instant columns or row versions, see
+  the end of this function. */
+  if (dict_table_is_comp(table) &&
+      !(new_index->is_clustered() &&
+        (table->has_instant_cols() || table->has_row_versions()))) {
+    dict_index_build_rec_layout(new_index);
   }
 
   dict_sys_mutex_enter();

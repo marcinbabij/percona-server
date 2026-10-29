@@ -972,6 +972,15 @@ struct zip_pad_info_t {
 #endif /* !UNIV_HOTBACKUP */
 };
 
+/** Mask of the fixed length (0 for a variable-length field) in an entry of
+rec_cache_t::layout. */
+constexpr uint16_t REC_LAYOUT_FIXED_LEN_MASK = 0x3FF;
+/** Flag of an rec_cache_t::layout entry: the field can be NULL. */
+constexpr uint16_t REC_LAYOUT_NULLABLE = 0x400;
+/** Flag of an rec_cache_t::layout entry: the length of the variable-length
+field can take two bytes (DATA_BIG_COL). */
+constexpr uint16_t REC_LAYOUT_BIG_COL = 0x800;
+
 /** If key is fixed length key then cache the record offsets on first
 computation. This will help save computation cycle that generate same
 redundant data. */
@@ -981,6 +990,14 @@ struct rec_cache_t {
 
   /** Number of NULLable columns among those for which offsets are cached */
   size_t nullable_cols{0};
+
+  /** Description of each field of a ROW_FORMAT=COMPACT or DYNAMIC leaf page
+  record, in the order of the fields in the record: the fixed length
+  (REC_LAYOUT_FIXED_LEN_MASK) and the REC_LAYOUT_NULLABLE and
+  REC_LAYOUT_BIG_COL flags. It lets rec_init_offsets_comp_ordinary() read one
+  array instead of the field and column objects. Only used for records of an
+  index without instant columns or row versions; nullptr if not built. */
+  const uint16_t *layout{nullptr};
 };
 
 /** Maximum number of records we insert or select from intrinsic table
