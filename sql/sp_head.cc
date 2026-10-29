@@ -2979,6 +2979,12 @@ bool sp_head::execute_procedure(THD *thd, mem_root_deque<Item *> *args) {
   thd->push_lock_usec(lock_usec_before_sp_exec);
   sp_rcontext *parent_sp_runtime_ctx = thd->sp_runtime_ctx;
   sp_rcontext *sp_runtime_ctx_saved = thd->sp_runtime_ctx;
+  auto restore_parent = create_scope_guard([&] {
+    thd->sp_runtime_ctx = sp_runtime_ctx_saved;
+    if (sp_runtime_ctx_saved == nullptr && parent_sp_runtime_ctx != nullptr)
+      ::destroy_at(parent_sp_runtime_ctx);
+    thd->pop_lock_usec(lock_usec_before_sp_exec);
+  });
   bool save_enable_slow_log = false;
   bool save_log_general = false;
 
@@ -2997,9 +3003,9 @@ bool sp_head::execute_procedure(THD *thd, mem_root_deque<Item *> *args) {
   }
 
   if (!parent_sp_runtime_ctx) {
-    // Create a temporary old context. We need it to pass OUT-parameter values.
+    // Top-level CALL arguments can name OUT parameters but no SP locals.
     parent_sp_runtime_ctx =
-        sp_rcontext::create(thd, m_root_parsing_ctx, nullptr);
+        sp_rcontext::create(thd, m_root_parsing_ctx, nullptr, false);
 
     if (!parent_sp_runtime_ctx) return true;
 
@@ -3013,14 +3019,7 @@ bool sp_head::execute_procedure(THD *thd, mem_root_deque<Item *> *args) {
   sp_rcontext *proc_runtime_ctx =
       sp_rcontext::create(thd, m_root_parsing_ctx, nullptr);
 
-  if (proc_runtime_ctx == nullptr) {
-    thd->sp_runtime_ctx = sp_runtime_ctx_saved;
-
-    if (sp_runtime_ctx_saved != nullptr) {
-      ::destroy_at(parent_sp_runtime_ctx);
-    }
-    return true;
-  }
+  if (proc_runtime_ctx == nullptr) return true;
 
   proc_runtime_ctx->sp = this;
 
@@ -3188,12 +3187,8 @@ bool sp_head::execute_procedure(THD *thd, mem_root_deque<Item *> *args) {
   if (save_security_ctx)
     m_security_ctx.restore_security_context(thd, save_security_ctx);
 
-  if (sp_runtime_ctx_saved == nullptr && parent_sp_runtime_ctx != nullptr)
-    ::destroy_at(parent_sp_runtime_ctx);
-
   ::destroy_at(proc_runtime_ctx);
-  thd->sp_runtime_ctx = sp_runtime_ctx_saved;
-  thd->pop_lock_usec(lock_usec_before_sp_exec);
+  restore_parent.reset();
 
   /*
     If not inside a procedure and a function printing warning

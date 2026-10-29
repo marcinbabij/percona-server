@@ -84,10 +84,14 @@ class sp_rcontext {
   /// @param root_parsing_ctx Top-level parsing context for this stored program.
   /// @param return_value_fld Field object to store the return value
   ///                         (for stored functions only).
+  /// @param with_variables   false to create neither the table nor the items
+  ///                         of the variables, for a context whose variables
+  ///                         are never accessed.
   ///
   /// @return valid sp_rcontext object or NULL in case of OOM-error.
   static sp_rcontext *create(THD *thd, const sp_pcontext *root_parsing_ctx,
-                             Field *return_value_fld);
+                             Field *return_value_fld,
+                             bool with_variables = true);
 
   ~sp_rcontext();
 
@@ -170,12 +174,17 @@ class sp_rcontext {
   /////////////////////////////////////////////////////////////////////////
 
   bool set_variable(THD *thd, bool standalone, uint var_idx, Item **value) {
+    assert(var_idx < m_var_items.size());
     return set_variable(thd, standalone, m_var_table->field[var_idx], value);
   }
 
-  Item *get_item(uint var_idx) const { return m_var_items[var_idx]; }
+  Item *get_item(uint var_idx) const {
+    assert(var_idx < m_var_items.size());
+    return m_var_items[var_idx];
+  }
 
   Item **get_item_addr(uint var_idx) const {
+    assert(var_idx < m_var_items.size());
     return m_var_items.array() + var_idx;
   }
 
