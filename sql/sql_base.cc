@@ -6175,8 +6175,75 @@ static bool set_non_locking_read_for_ACL_table(THD *thd, Table_ref *tl,
   @retval  true   Error, reported.
 */
 
+/**
+  Bind every table of this statement to an instance already kept open for
+  the procedure transaction. Returns false when any table is missing or
+  its lock is too weak, without changing the open list.
+*/
+static bool reuse_kept_sp_tables(THD *thd, Table_ref **start, uint *counter) {
+  if (!thd->sp_keep_tables || start == nullptr || *start == nullptr)
+    return false;
+  Table_ref *const end = thd->lex->first_not_own_table();
+  TABLE *chosen[64];
+  Table_ref *refs[64];
+  uint n = 0;
+  for (Table_ref *tr = *start; tr != nullptr && tr != end;
+       tr = tr->next_global) {
+    if (tr->is_view() || tr->is_derived() || is_temporary_table(tr) ||
+        tr->schema_table != nullptr || tr->is_placeholder() ||
+        tr->open_strategy != Table_ref::OPEN_NORMAL)
+      return false;
+    const char *key = nullptr;
+    const size_t key_length = get_table_def_key(tr, &key);
+    TABLE *best = nullptr;
+    int best_distance = INT_MAX;
+    for (TABLE *table = thd->open_tables; table != nullptr;
+         table = table->next) {
+      if (table->s->table_cache_key.length != key_length ||
+          memcmp(table->s->table_cache_key.str, key, key_length) != 0)
+        continue;
+      if (my_strcasecmp(system_charset_info, table->alias, tr->alias) != 0)
+        continue;
+      if (table->query_id != 0) continue;
+      bool taken = false;
+      for (uint i = 0; i < n; ++i)
+        if (chosen[i] == table) taken = true;
+      if (taken) continue;
+      const int distance = static_cast<int>(table->reginfo.lock_type) -
+                           static_cast<int>(tr->lock_descriptor().type);
+      if (distance < 0) continue;
+      if (distance < best_distance) {
+        best = table;
+        best_distance = distance;
+        if (distance == 0) break;
+      }
+    }
+    if (best == nullptr || n == sizeof(chosen) / sizeof(chosen[0]))
+      return false;
+    chosen[n] = best;
+    refs[n] = tr;
+    ++n;
+  }
+  if (n == 0) return false;
+  *counter = 0;
+  for (uint i = 0; i < n; ++i) {
+    TABLE *table = chosen[i];
+    Table_ref *tr = refs[i];
+    table->reset();
+    table->set_created();
+    table->query_id = thd->query_id;
+    tr->set_updatable();
+    tr->set_insertable();
+    tr->table = table;
+    table->init(thd, tr);
+    ++(*counter);
+  }
+  return true;
+}
+
 bool open_tables(THD *thd, Table_ref **start, uint *counter, uint flags,
                  Prelocking_strategy *prelocking_strategy) {
+  if (reuse_kept_sp_tables(thd, start, counter)) return false;
   /*
     We use pointers to "next_global" member in the last processed
     Table_ref element and to the "next" member in the last processed
