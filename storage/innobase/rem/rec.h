@@ -1098,6 +1098,30 @@ static inline enum REC_INSERT_STATE rec_init_null_and_len_comp(
   return (rec_insert_state);
 }
 
+/** True when none of the n_null nullable fields is NULL.
+The bitmap is the compact-record null bitmap: the first byte is nulls,
+further bytes lie at lower addresses, and only the low bits of the last
+byte are defined. n_null == 0 is clear. */
+static inline bool rec_offs_nulls_clear(const byte *nulls, uint16_t n_null) {
+  if (n_null == 0) {
+    return true;
+  }
+  ulint bits_left = n_null;
+  const ulint n_bytes = UT_BITS_IN_BYTES(n_null);
+  for (ulint i = 0; i < n_bytes; ++i) {
+    const ulint take = bits_left >= 8 ? 8 : bits_left;
+    const byte mask =
+        take == 8 ? static_cast<byte>(0xff)
+                  : static_cast<byte>((1u << take) - 1);
+    if (*nulls & mask) {
+      return false;
+    }
+    --nulls;
+    bits_left -= take;
+  }
+  return true;
+}
+
 /** Determine the offset to each field in a leaf-page record in
 ROW_FORMAT=COMPACT.  This is a special case of rec_init_offsets() and
 rec_get_offsets().
@@ -1169,6 +1193,22 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
     ulint any_ext = 0;
     ulint null_mask = 1;
     const ulint n = rec_offs_n_fields(offsets);
+
+    /* All-fixed, no NULL: the field ends do not depend on this record. */
+    const ulint *const fixed_full = index->rec_cache.fixed_full_offsets;
+    if (fixed_full != nullptr && n <= rec_offs_n_fields(fixed_full) &&
+        rec_offs_nulls_clear(nulls, n_null)) {
+      const ulint *const src = rec_offs_base(fixed_full);
+#ifndef UNIV_DEBUG
+      ulint *const dst = rec_offs_base(offsets);
+      for (ulint i = 0; i <= n; ++i) {
+        dst[i] = src[i];
+      }
+      return;
+#else
+      layout_offsets.assign(src, src + n + 1);
+#endif /* UNIV_DEBUG */
+    }
 
     if (n_null == 0) {
       /* No null bitmap. Skip the per-field nullable test. */
@@ -1252,7 +1292,13 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
         (rec - (layout_lens + 1)) | REC_OFFS_COMPACT | any_ext;
 
 #ifdef UNIV_DEBUG
-    layout_offsets.assign(rec_offs_base(offsets), rec_offs_base(offsets) + n + 1);
+    if (!layout_offsets.empty()) {
+      ut_ad(layout_offsets.size() == n + 1);
+      ut_ad(std::equal(layout_offsets.begin(), layout_offsets.end(),
+                       rec_offs_base(offsets)));
+    }
+    layout_offsets.assign(rec_offs_base(offsets),
+                          rec_offs_base(offsets) + n + 1);
 #else
     return;
 #endif /* UNIV_DEBUG */
