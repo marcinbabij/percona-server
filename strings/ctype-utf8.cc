@@ -5379,6 +5379,29 @@ static void my_hash_sort_utf8mb3(const CHARSET_INFO *cs, const uint8_t *s,
   tmp1 = *n1;
   tmp2 = *n2;
 
+  /* ASCII bytes have the same weight as my_mb_wc_utf8mb3 plus
+  my_tosort_unicode, and the same hash step. A non-ASCII byte continues
+  below. User-variable names in particular are ASCII. */
+  {
+    const MY_UNICASE_CHARACTER *page0 = uni_plane->page[0];
+    const bool lower = cs->state & MY_CS_LOWER_SORT;
+    while (s < e && *s < 0x80) {
+      my_wc_t awc = *s;
+      if (awc <= uni_plane->maxchar) {
+        if (page0 != nullptr) {
+          awc = lower ? page0[awc].tolower : page0[awc].sort;
+        }
+      } else {
+        awc = MY_CS_REPLACEMENT_CHARACTER;
+      }
+      tmp1 ^= (((tmp1 & 63) + tmp2) * (awc & 0xFF)) + (tmp1 << 8);
+      tmp2 += 3;
+      tmp1 ^= (((tmp1 & 63) + tmp2) * (awc >> 8)) + (tmp1 << 8);
+      tmp2 += 3;
+      s++;
+    }
+  }
+
   while ((s < e) && (res = my_mb_wc_utf8mb3(&wc, s, e)) > 0) {
     my_tosort_unicode(uni_plane, &wc, cs->state);
     tmp1 ^= (((tmp1 & 63) + tmp2) * (wc & 0xFF)) + (tmp1 << 8);
