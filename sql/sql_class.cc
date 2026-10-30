@@ -932,6 +932,13 @@ void THD::store_cached_properties(cached_properties prop_mask) {
             static_cast<int>(prop_mask) & static_cast<int>(property));
   };
 
+  if (m_protocol == nullptr) return;
+
+  const auto asked = static_cast<uint32_t>(prop_mask);
+  if (m_cached_properties_query_id == query_id &&
+      (m_cached_properties_mask & asked) == asked)
+    return;
+
   /* Called from hot getters; the values rarely change, so avoid the
      sequentially consistent store (a full barrier) when nothing changed.
      Readers in other threads only need an eventually consistent value. */
@@ -946,6 +953,11 @@ void THD::store_cached_properties(cached_properties prop_mask) {
     if (m_cached_rw_status.load(std::memory_order_relaxed) != rw_status)
       m_cached_rw_status.store(rw_status, std::memory_order_relaxed);
   }
+
+  if (m_cached_properties_query_id != query_id)
+    m_cached_properties_mask = 0;
+  m_cached_properties_query_id = query_id;
+  m_cached_properties_mask |= asked;
 }
 
 void THD::copy_table_access_properties(THD *thd) {

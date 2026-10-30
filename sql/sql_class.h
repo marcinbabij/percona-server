@@ -1503,6 +1503,13 @@ class THD : public MDL_context_owner,
     affect performance.
   */
   std::atomic<bool> m_cached_is_connection_alive;
+
+  /** query_id for which the cached protocol properties were refreshed.
+  Mid-statement PROCESSLIST state stays at the value from the first
+  refresh of that statement. */
+  uint64_t m_cached_properties_query_id{0};
+  /** Bits of cached_properties already refreshed for that query_id. */
+  uint32_t m_cached_properties_mask{0};
   std::atomic<uint> m_cached_rw_status;
 
  public:
