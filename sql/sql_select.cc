@@ -1279,7 +1279,7 @@ bool is_sp_point_query(THD *thd, LEX *lex) {
   // max_join_size requires the optimizer's row-access estimate.
   if (!(thd->variables.option_bits & OPTION_BIG_SELECTS)) return false;
   const Query_block *qb = lex->unit->first_query_block();
-  return qb->leaf_table_count >= 1 && qb->leaf_table_count <= 1 &&
+  return qb->leaf_table_count >= 1 && qb->leaf_table_count <= 2 &&
          !qb->is_grouped() && !qb->is_ordered() &&
          qb->having_cond() == nullptr && !qb->has_windows() &&
          qb->offset_limit == nullptr && !qb->has_limit() &&
@@ -1319,7 +1319,7 @@ bool Sql_cmd_select::execute_inner(THD *thd) {
   auto *result = dynamic_cast<Query_dumpvar *>(lex->unit->query_result());
   if (result == nullptr) return Sql_cmd_dml::execute_inner(thd);
 
-  Sp_point_key keys[1];
+  Sp_point_key keys[2];
   std::span<Sp_point_key> used(keys, qb->leaf_table_count);
   Table_ref *tr = qb->leaf_tables;
   for (Sp_point_key &key : used) {
@@ -1328,6 +1328,8 @@ bool Sql_cmd_select::execute_inner(THD *thd) {
     key.table = tr->table;
     tr = tr->next_leaf;
   }
+  if (tr != nullptr || (used.size() == 2 && keys[0].table == keys[1].table))
+    return Sql_cmd_dml::execute_inner(thd);
   if (!bind_sp_point_keys(qb->where_cond(), used))
     return Sql_cmd_dml::execute_inner(thd);
   for (const Sp_point_key &key : used) {

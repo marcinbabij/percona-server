@@ -109,6 +109,31 @@ init	-1
 CALL p(1, 1);
 vc	vd
 x	10
+# Two tables, each by its full integer primary key
+CREATE TABLE w (id INT NOT NULL PRIMARY KEY, tax INT) ENGINE=InnoDB;
+INSERT INTO w VALUES (1, 7), (2, 8);
+CREATE PROCEDURE j(IN wid INT, IN a INT, IN b INT)
+BEGIN
+DECLARE vc VARCHAR(10) DEFAULT 'init';
+DECLARE vt INT DEFAULT -1;
+SELECT t.c, w.tax INTO vc, vt FROM t, w
+WHERE w.id = wid AND t.a = a AND t.b = b;
+SELECT vc, vt;
+END|
+CALL j(1, 1, 2);
+vc	vt
+y	7
+CALL j(2, 2, 1);
+vc	vt
+z	8
+CALL j(1, 9, 9);
+vc	vt
+init	-1
+CALL j(NULL, 1, 1);
+vc	vt
+init	-1
+DROP PROCEDURE j;
+DROP TABLE w;
 DROP PROCEDURE p;
 DROP PROCEDURE q;
 DROP PROCEDURE qu;
