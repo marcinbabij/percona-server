@@ -460,9 +460,7 @@ static int update_integer_primary_key(
 
   table->mark_columns_needed_for_update(thd, false);
   table->mark_columns_per_binlog_row_image(thd);
-  if (!query_block->table_list.first->is_json_duality_view() &&
-      prepare_partial_update(nullptr, query_block->fields, values))
-    return -1;
+  if (prepare_partial_update(nullptr, query_block->fields, values)) return -1;
   if (table->setup_partial_update()) return -1;
 
   uchar key_buff[MAX_KEY_LENGTH];
