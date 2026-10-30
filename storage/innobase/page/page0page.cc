@@ -505,6 +505,17 @@ static bool rec_comp_ordinary_physical_size(const rec_t *rec,
     return false;
   }
 
+  /* All-fixed record with no NULL: extra and data were cached with the
+  offsets. A NULL omits a field, so that record is measured below. */
+  if (const ulint *const fixed = index->rec_cache.fixed_full_offsets) {
+    const byte *const nulls = rec - (REC_N_NEW_EXTRA_BYTES + 1);
+    if (rec_offs_nulls_clear(nulls, static_cast<uint16_t>(index->n_nullable))) {
+      *extra = rec_offs_extra_size(fixed);
+      *data = rec_offs_data_size(fixed);
+      return true;
+    }
+  }
+
   const uint16_t *const layout = index->rec_cache.layout;
   const ulint n = dict_index_get_n_fields(index);
   const byte *nulls = rec - (REC_N_NEW_EXTRA_BYTES + 1);
