@@ -33,8 +33,6 @@
 
 #include "sql/sql_select.h"
 
-#include <span>
-
 #include <stdio.h>
 #include <string.h>
 
@@ -1115,29 +1113,6 @@ void notify_plugins_after_select(THD *thd, const Sql_cmd *cmd) {
       MYSQL_STORAGE_ENGINE_PLUGIN, &executed_in);
 }
 
-namespace {
-
-/** A full or leading integer primary key bound by a stored-program WHERE. */
-struct Sp_point_key {
-  TABLE *table{nullptr};
-  uint parts{0};
-  Item *values[MAX_REF_PARTS]{};
-
-  bool full() const;
-
-  /**
-    Open the primary index and read the row or first matching prefix with
-    the statement's lock mode. The caller closes the index if opened. The
-    key buffer and its length can be passed to ha_index_next_same() to
-    continue a prefix scan.
-    @return 1 on error or kill (reported), 0 on a row, -1 if none matches
-  */
-  int read(THD *thd, uchar *buffer, uint *length) const;
-};
-
-/** Bind every conjunct exactly once to a leading key part of one table. */
-bool bind_sp_point_keys(Item *where, std::span<Sp_point_key> keys);
-
 bool Sp_point_key::full() const {
   return parts == table->key_info[table->s->primary_key].user_defined_key_parts;
 }
@@ -1251,8 +1226,6 @@ int Sp_point_key::read(THD *thd, uchar *buffer, uint *length) const {
   }
   return error == 0 ? 0 : -1;
 }
-
-}  // namespace
 
 bool sp_keep_int_equalities(THD *thd, Item *cond, const Table_ref *tr,
                             const ORDER *order) {

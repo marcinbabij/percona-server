@@ -360,6 +360,97 @@ static bool check_constant_expressions(const mem_root_deque<Item *> &values) {
 }
 
 /**
+  UPDATE of one InnoDB row by its full integer primary key.
+
+  The WHERE clause is only those equalities, the SET list does not change
+  the key, and there is no trigger, partition, view, IGNORE or binary log.
+  The row is read and updated directly. @c 0 means this shape does not apply.
+
+  @returns 1 if the statement finished, -1 on error, 0 if not applicable
+*/
+static int update_integer_primary_key(THD *thd, TABLE *table,
+                                      Query_block *query_block,
+                                      COPY_INFO *update, Item *cond,
+                                      const mem_root_deque<Item *> &values) {
+  Sp_point_key point{table};
+  // MATCH() in the SET list needs the init_ftfuncs() of the general path.
+  if (query_block->has_ft_funcs() || !bind_sp_point_keys(cond, {&point, 1}) ||
+      !point.full() ||
+      is_key_used(table, table->s->primary_key, table->write_set))
+    return 0;
+
+  table->mark_columns_needed_for_update(thd, false);
+  table->mark_columns_per_binlog_row_image(thd);
+  if (prepare_partial_update(&thd->opt_trace, query_block->fields, values))
+    return -1;
+  if (table->setup_partial_update()) return -1;
+
+  uchar buffer[MAX_KEY_LENGTH];
+  uint length;
+  const int status = point.read(thd, buffer, &length);
+  auto close_index =
+      create_scope_guard([table] { table->file->ha_index_or_rnd_end(); });
+  if (status > 0) return -1;
+
+  auto reset_truncated_fields = create_scope_guard(
+      [thd] { thd->check_for_truncated_fields = CHECK_FIELD_IGNORE; });
+  ha_rows found_rows = 0;
+  ha_rows updated_rows = 0;
+  if (status == 0) {
+    thd->inc_examined_row_count(1);
+    thd->check_for_truncated_fields = CHECK_FIELD_WARN;
+    thd->num_truncated_fields = 0L;
+    store_record(table, record[1]);
+    bool is_row_changed = false;
+    if (fill_record_n_invoke_before_triggers(thd, update, query_block->fields,
+                                             values, table, TRG_EVENT_UPDATE, 0,
+                                             false, &is_row_changed))
+      return -1;
+    found_rows = 1;
+    if (is_row_changed) {
+      if (invoke_table_check_constraints(thd, table)) {
+        if (thd->is_error()) return -1;
+      } else if (use_sql_fk_checks_for_table(thd, table) &&
+                 (check_all_child_fk_ref(thd, table,
+                                         enum_fk_dml_type::FK_UPDATE) ||
+                  check_all_parent_fk_ref(thd, table,
+                                          enum_fk_dml_type::FK_UPDATE))) {
+        if (thd->is_error()) return -1;
+      } else {
+        const int error =
+            table->file->ha_update_row(table->record[1], table->record[0]);
+        if (error == 0) {
+          updated_rows = 1;
+        } else if (error != HA_ERR_RECORD_IS_THE_SAME) {
+          // As the general path: a fatal error is not for routine handlers.
+          table->file->print_error(error, table->file->is_fatal_error(error)
+                                              ? MYF(ME_FATALERROR)
+                                              : MYF(0));
+          return -1;
+        }
+      }
+    }
+    thd->get_stmt_da()->inc_current_row_for_condition();
+  }
+
+  char buff[MYSQL_ERRMSG_SIZE];
+  snprintf(buff, sizeof(buff), ER_THD(thd, ER_UPDATE_INFO), (long)found_rows,
+           (long)updated_rows,
+           (long)thd->get_stmt_da()->current_statement_cond_count());
+  const ulonglong id = thd->arg_of_last_insert_id_function
+                           ? thd->first_successful_insert_id_in_prev_stmt
+                           : 0;
+  const ha_rows row_count =
+      thd->get_protocol()->has_client_capability(CLIENT_FOUND_ROWS)
+          ? found_rows
+          : updated_rows;
+  my_ok(thd, row_count, id, buff);
+  thd->updated_row_count += row_count;
+  thd->current_found_rows = found_rows;
+  return 1;
+}
+
+/**
   Perform an update to a set of rows in a single table.
 
   @param thd     Thread handler
@@ -484,6 +575,21 @@ bool Sql_cmd_update::update_single_table(THD *thd) {
     }
   } else if (keep_where) {
     (*conds)->update_used_tables();
+    /*
+      One InnoDB row located by its integer primary key. The binary log
+      keeps the general path, which sets up the logged row image and writes
+      the statement of statement-based logging.
+    */
+    if (!using_limit && table->part_info == nullptr && !lex->is_ignore() &&
+        !table_list->is_view() && !table_list->is_json_duality_view() &&
+        table_list->index_hints == nullptr &&
+        table_list->opt_hints_table == nullptr && !mysql_bin_log.is_open() &&
+        table->file->ht->db_type == DB_TYPE_INNODB &&
+        !has_update_triggers) {
+      const int point = update_integer_primary_key(
+          thd, table, query_block, &update, *conds, *update_value_list);
+      if (point != 0) return point < 0;
+    }
   }
 
   /*

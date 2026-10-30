@@ -32,6 +32,7 @@
 #include <sys/types.h>
 
 #include <climits>
+#include <span>
 #include <string_view>
 
 #include "my_base.h"
@@ -72,6 +73,27 @@ class Window;
 
 typedef ulonglong nested_join_map;
 typedef Mem_root_array<Func_ptr> Func_ptr_array;
+
+/** A full or leading integer primary key bound by a stored-program WHERE. */
+struct Sp_point_key {
+  TABLE *table{nullptr};
+  uint parts{0};
+  Item *values[MAX_REF_PARTS]{};
+
+  bool full() const;
+
+  /**
+    Open the primary index and read the row or first matching prefix with
+    the statement's lock mode. The caller closes the index if opened. The
+    key buffer and its length can be passed to ha_index_next_same() to
+    continue a prefix scan.
+    @return 1 on error or kill (reported), 0 on a row, -1 if none matches
+  */
+  int read(THD *thd, uchar *buffer, uint *length) const;
+};
+
+/** Bind every conjunct exactly once to a leading key part of one table. */
+bool bind_sp_point_keys(Item *where, std::span<Sp_point_key> keys);
 
 /// May a single-table UPDATE or DELETE keep its integer WHERE equalities?
 bool sp_keep_int_equalities(THD *thd, Item *cond, const Table_ref *table,
