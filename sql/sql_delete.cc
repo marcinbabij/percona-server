@@ -299,7 +299,17 @@ bool Sql_cmd_delete::delete_from_single_table(THD *thd) {
     it here for now, to keep it consistent with how multi-table
     deletes are optimized in JOIN::optimize().
   */
-  if (*conds != nullptr || order != nullptr) {
+  /*
+    Same shortcut as single-table UPDATE: integer equalities in a stored
+    program are not rewritten by equality propagation.
+  */
+  const bool keep_where =
+      *conds != nullptr && thd->sp_runtime_ctx != nullptr && order == nullptr &&
+      table->vfield == nullptr && table_list->check_option == nullptr &&
+      !lex->is_explain() && !thd->opt_trace.is_started() &&
+      where_is_simple_int_equalities(*conds);
+
+  if ((*conds != nullptr || order != nullptr) && !keep_where) {
     static_cast<void>(substitute_gc(thd, query_block, *conds, nullptr, order));
   }
   const bool const_cond = *conds == nullptr || (*conds)->const_item();
@@ -376,7 +386,7 @@ bool Sql_cmd_delete::delete_from_single_table(THD *thd) {
     /* Handler didn't support fast delete; Delete rows one by one */
   }
 
-  if (*conds != nullptr) {
+  if (*conds != nullptr && !keep_where) {
     COND_EQUAL *cond_equal = nullptr;
     Item::cond_result result;
 
@@ -402,6 +412,8 @@ bool Sql_cmd_delete::delete_from_single_table(THD *thd) {
 
       (*conds)->update_used_tables();
     }
+  } else if (keep_where) {
+    (*conds)->update_used_tables();
   }
 
   /* Prune a second time to be able to prune on subqueries in WHERE clause. */

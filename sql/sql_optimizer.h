@@ -1110,6 +1110,7 @@ bool uses_index_fields_only(Item *item, TABLE *tbl, uint keyno,
                             bool other_tbls_ok);
 bool remove_eq_conds(THD *thd, Item *cond, Item **retcond,
                      Item::cond_result *cond_value);
+bool where_is_simple_int_equalities(const Item *cond);
 bool optimize_cond(THD *thd, Item **conds, COND_EQUAL **cond_equal,
                    mem_root_deque<Table_ref *> *join_list,
                    Item::cond_result *cond_value);

@@ -10597,6 +10597,50 @@ ORDER *JOIN::remove_const(ORDER *first_order, Item *cond, bool change,
   @returns false if success, true if error
 */
 
+/** One "integer column = integer variable or literal" equality. */
+static bool is_simple_int_equality(const Item *cond) {
+  if (cond->type() != Item::FUNC_ITEM) return false;
+  const Item_func *func = down_cast<const Item_func *>(cond);
+  if (func->functype() != Item_func::EQ_FUNC) return false;
+  Item **args = func->arguments();
+  for (int i = 0; i < 2; ++i) {
+    const Item *column = args[i];
+    const Item *other = args[1 - i];
+    if (column->type() != Item::FIELD_ITEM) continue;
+    const Field *field = down_cast<const Item_field *>(column)->field;
+    if (field == nullptr) return false;
+    switch (field->type()) {
+      case MYSQL_TYPE_TINY:
+      case MYSQL_TYPE_SHORT:
+      case MYSQL_TYPE_LONG:
+      case MYSQL_TYPE_LONGLONG:
+      case MYSQL_TYPE_INT24:
+        break;
+      default:
+        return false;
+    }
+    if (other->type() != Item::ROUTINE_FIELD_ITEM &&
+        other->type() != Item::INT_ITEM)
+      return false;
+    if (other->result_type() != INT_RESULT) return false;
+    return true;
+  }
+  return false;
+}
+
+bool where_is_simple_int_equalities(const Item *cond) {
+  if (cond == nullptr) return false;
+  if (cond->type() == Item::COND_ITEM) {
+    const Item_cond *and_cond = down_cast<const Item_cond *>(cond);
+    if (and_cond->functype() != Item_func::COND_AND_FUNC) return false;
+    for (const Item &arg : *and_cond->argument_list()) {
+      if (!is_simple_int_equality(&arg)) return false;
+    }
+    return true;
+  }
+  return is_simple_int_equality(cond);
+}
+
 bool optimize_cond(THD *thd, Item **cond, COND_EQUAL **cond_equal,
                    mem_root_deque<Table_ref *> *join_list,
                    Item::cond_result *cond_value) {

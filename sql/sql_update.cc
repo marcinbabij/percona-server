@@ -446,10 +446,21 @@ bool Sql_cmd_update::update_single_table(THD *thd) {
     it here for now, to keep it consistent with how multi-table
     updates are optimized in JOIN::optimize().
   */
-  if (*conds != nullptr || order != nullptr)
+  /*
+    A stored-program UPDATE whose WHERE is only integer equalities has
+    nothing for equality propagation or constant folding to change.
+    Skipping those walks is the same condition the range optimizer sees.
+  */
+  const bool keep_where =
+      *conds != nullptr && thd->sp_runtime_ctx != nullptr && order == nullptr &&
+      table->vfield == nullptr && table_list->check_option == nullptr &&
+      !thd->lex->is_explain() && !trace->is_started() &&
+      where_is_simple_int_equalities(*conds);
+
+  if ((*conds != nullptr || order != nullptr) && !keep_where)
     static_cast<void>(substitute_gc(thd, query_block, *conds, nullptr, order));
 
-  if (*conds != nullptr) {
+  if (*conds != nullptr && !keep_where) {
     if (table_list->check_option) {
       // See the explanation in multi-table UPDATE code path
       // (Query_result_update::prepare).
@@ -479,6 +490,8 @@ bool Sql_cmd_update::update_single_table(THD *thd) {
 
       (*conds)->update_used_tables();
     }
+  } else if (keep_where) {
+    (*conds)->update_used_tables();
   }
 
   /*
