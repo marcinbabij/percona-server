@@ -2534,6 +2534,27 @@ static void dict_index_build_rec_layout(dict_index_t *index) {
   }
 
   index->rec_cache.layout = layout;
+  index->rec_cache.fixed_full_offsets = nullptr;
+
+  /* A record whose fields are all fixed length and all present has the same
+  field ends for every row. Cache those ends so the record walk can copy
+  them. A NULL fixed-length field is omitted, so that case stays on the
+  general walk. */
+  bool all_fixed = n_fields > 0 && n_fields <= REC_MAX_N_FIELDS;
+  for (size_t i = 0; all_fixed && i < n_fields; i++) {
+    if ((layout[i] & REC_LAYOUT_FIXED_LEN_MASK) == 0) {
+      all_fixed = false;
+    }
+  }
+  if (all_fixed) {
+    const auto offsets_len = n_fields + (1 + REC_OFFS_HEADER_SIZE);
+    auto *const fixed = static_cast<ulint *>(
+        mem_heap_alloc(index->heap, sizeof(ulint) * offsets_len));
+    rec_offs_set_n_alloc(fixed, offsets_len);
+    rec_offs_set_n_fields(fixed, n_fields);
+    rec_init_fixed_offsets(index, fixed);
+    index->rec_cache.fixed_full_offsets = fixed;
+  }
 
   /* The leading integer fields for cmp_dtuple_rec_with_match_low(). */
   if (dict_index_is_ibuf(index) || dict_index_is_spatial(index) ||

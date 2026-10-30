@@ -1012,6 +1012,13 @@ struct rec_cache_t {
 
   /** Offsets of the leading integer fields, see n_int_key_fields. */
   uint8_t int_key_offs[REC_INT_KEY_MAX_FIELDS + 1]{};
+
+  /** Offsets of every field of an ordinary leaf record when every field has
+  a fixed length and none of them is NULL. nullptr when any field is
+  variable-length. The array is a rec_get_offsets() array; only
+  rec_offs_base()[0..n] is shared across records. A record with a set null
+  bit has a different layout and must not use this array. */
+  const ulint *fixed_full_offsets{nullptr};
 };
 
 /** Maximum number of records we insert or select from intrinsic table
