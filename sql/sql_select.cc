@@ -1671,6 +1671,236 @@ bool execute_sp_eq_join(THD *thd, LEX *lex, const Sp_eq_join &js) {
   return false;
 }
 
+/**
+  SELECT SUM(col) or COUNT(col) INTO var FROM one InnoDB table, restricted by
+  a leading integer primary-key prefix and nothing else. Delivery's
+  SUM(ol_amount) for one order is this shape. The aggregate always yields
+  one row (NULL when no row matches), so it does not raise NOT FOUND.
+*/
+struct Sp_prefix_agg {
+  TABLE *table;
+  Item_sum *sum;
+  Query_dumpvar *result;
+  uint n_bound;
+  Item *values[MAX_REF_PARTS];
+};
+
+bool find_sp_prefix_agg(THD *thd, LEX *lex, Sp_prefix_agg *ag) {
+  if (thd->sp_runtime_ctx == nullptr || lex->is_explain() ||
+      thd->opt_trace.is_started() || lex->using_secondary_engine() ||
+      thd->secondary_engine_optimization() ==
+          Secondary_engine_optimization::SECONDARY) {
+    return false;
+  }
+  Query_expression *const unit = lex->unit;
+  if (!unit->is_simple()) return false;
+  Query_block *const qb = unit->first_query_block();
+  if (qb->leaf_table_count != 1 || qb->group_list.elements != 0 ||
+      !qb->agg_func_used() || qb->is_ordered() || qb->having_cond() != nullptr ||
+      qb->has_windows() || qb->has_limit() || qb->offset_limit != nullptr ||
+      qb->first_inner_query_expression() != nullptr ||
+      (qb->opt_hints_qb != nullptr && !qb->opt_hints_qb->is_empty()) ||
+      (qb->active_options() & (SELECT_DISTINCT | OPTION_FOUND_ROWS |
+                               OPTION_BUFFER_RESULT | SELECT_NO_UNLOCK)) != 0) {
+    return false;
+  }
+  ag->result = dynamic_cast<Query_dumpvar *>(unit->query_result());
+  if (ag->result == nullptr) return false;
+
+  Item *only = nullptr;
+  uint nfields = 0;
+  for (Item *item : VisibleFields(qb->fields)) {
+    only = item;
+    if (++nfields > 1) return false;
+  }
+  if (nfields != 1 || only->type() != Item::SUM_FUNC_ITEM) return false;
+  Item_sum *const sum = down_cast<Item_sum *>(only);
+  if (sum->has_with_distinct() || sum->window() != nullptr ||
+      sum->argument_count() != 1)
+    return false;
+  if (sum->sum_func() != Item_sum::SUM_FUNC &&
+      sum->sum_func() != Item_sum::COUNT_FUNC)
+    return false;
+  Item *const arg = sum->arguments()[0];
+  if (arg->type() != Item::FIELD_ITEM) return false;
+  Field *const arg_field = down_cast<Item_field *>(arg)->field;
+  if (arg_field == nullptr) return false;
+  if (sum->sum_func() == Item_sum::SUM_FUNC &&
+      arg->result_type() != INT_RESULT && arg->result_type() != DECIMAL_RESULT &&
+      arg->result_type() != REAL_RESULT)
+    return false;
+
+  Table_ref *const tr = qb->leaf_tables;
+  TABLE *const table = tr->table;
+  if (table == nullptr || arg_field->table != table || !tr->is_base_table() ||
+      tr->outer_join || tr->join_cond() != nullptr || tr->index_hints != nullptr ||
+      tr->opt_hints_table != nullptr ||
+      tr->lock_descriptor().action != THR_DEFAULT ||
+      table->file->ht->db_type != DB_TYPE_INNODB ||
+      table->part_info != nullptr || table->vfield != nullptr ||
+      table->s->tmp_table != NO_TMP_TABLE || table->s->primary_key == MAX_KEY) {
+    return false;
+  }
+  const KEY *const key = &table->key_info[table->s->primary_key];
+  const uint n_parts = key->user_defined_key_parts;
+  if (n_parts == 0 || n_parts > MAX_REF_PARTS) return false;
+  for (uint i = 0; i < n_parts; ++i) {
+    const KEY_PART_INFO *part = &key->key_part[i];
+    if (!is_int_field_type(part->field->type()) || part->field->is_nullable() ||
+        part->length != part->field->key_length())
+      return false;
+    ag->values[i] = nullptr;
+  }
+
+  Item *const where = qb->where_cond();
+  if (where == nullptr) return false;
+  List<Item> *conds = nullptr;
+  uint n_eq = 1;
+  if (where->type() == Item::COND_ITEM) {
+    if (down_cast<Item_cond *>(where)->functype() != Item_func::COND_AND_FUNC)
+      return false;
+    conds = down_cast<Item_cond *>(where)->argument_list();
+    n_eq = conds->size();
+    if (n_eq == 0 || n_eq > n_parts) return false;
+  } else if (n_parts != 1) {
+    return false;
+  }
+  auto bind_part = [&](Item *cond) {
+    Field *field;
+    Item *value;
+    if (!match_int_column_equality(cond, table, &field, &value)) return false;
+    for (uint i = 0; i < n_parts; ++i) {
+      if (key->key_part[i].field->field_index() == field->field_index()) {
+        if (ag->values[i] != nullptr) return false;
+        ag->values[i] = value;
+        return true;
+      }
+    }
+    return false;
+  };
+  if (conds != nullptr) {
+    for (Item &cond : *conds) {
+      if (!bind_part(&cond)) return false;
+    }
+  } else if (!bind_part(where)) {
+    return false;
+  }
+  uint n_bound = 0;
+  for (; n_bound < n_parts && ag->values[n_bound] != nullptr; ++n_bound) {
+  }
+  for (uint i = n_bound; i < n_parts; ++i)
+    if (ag->values[i] != nullptr) return false;
+  if (n_bound != n_eq || n_bound == 0) return false;
+
+  ag->table = table;
+  ag->sum = sum;
+  ag->n_bound = n_bound;
+  return true;
+}
+
+bool execute_sp_prefix_agg(THD *thd, LEX *lex, const Sp_prefix_agg &ag) {
+  TABLE *const table = ag.table;
+  Item_sum *const sum = ag.sum;
+  if (sum->set_aggregator(Aggregator::SIMPLE_AGGREGATOR) ||
+      sum->aggregator_setup(thd))
+    return true;
+  sum->aggregator_clear();
+
+  const uint keynr = table->s->primary_key;
+  const KEY *const key = &table->key_info[keynr];
+  const uint n_parts = key->user_defined_key_parts;
+  const uint n_bound = ag.n_bound;
+  uchar key_buff[MAX_KEY_LENGTH];
+  uchar *key_pos = key_buff;
+  bool impossible = false;
+  for (uint i = 0; i < n_bound; ++i) {
+    const KEY_PART_INFO *const part = &key->key_part[i];
+    Item *const value = ag.values[i];
+    const longlong v = value->val_int();
+    if (thd->is_error()) return true;
+    if (value->null_value ||
+        !int_value_fits_field(part->field, v, value->unsigned_flag)) {
+      impossible = true;
+      break;
+    }
+    switch (part->length) {
+      case 1:
+        *key_pos = static_cast<uchar>(v);
+        break;
+      case 2:
+        int2store(key_pos, static_cast<uint16>(v));
+        break;
+      case 3:
+        int3store(key_pos, static_cast<uint32>(v));
+        break;
+      case 4:
+        int4store(key_pos, static_cast<uint32>(v));
+        break;
+      default:
+        int8store(key_pos, static_cast<ulonglong>(v));
+        break;
+    }
+    key_pos += part->store_length;
+  }
+
+  ha_rows scanned = 0;
+  if (!impossible) {
+    const uint prefix_len = static_cast<uint>(key_pos - key_buff);
+    const bool full_key = n_bound == n_parts;
+    int error = table->file->ha_index_init(keynr, false);
+    if (error != 0) {
+      report_handler_error(table, error);
+      return true;
+    }
+    error = table->file->ha_index_read_map(
+        table->record[0], key_buff, make_prev_keypart_map(n_bound),
+        full_key ? HA_READ_KEY_EXACT : HA_READ_KEY_OR_NEXT);
+    uchar row_key[MAX_KEY_LENGTH];
+    while (error == 0) {
+      if (!full_key) {
+        key_copy(row_key, table->record[0], key, prefix_len);
+        if (memcmp(row_key, key_buff, prefix_len) != 0) break;
+      }
+      if (sum->aggregator_add()) {
+        table->file->ha_index_end();
+        return true;
+      }
+      ++scanned;
+      if (full_key) break;
+      error = table->file->ha_index_next(table->record[0]);
+    }
+    const int end_error = table->file->ha_index_end();
+    if (error != 0 && error != HA_ERR_KEY_NOT_FOUND &&
+        error != HA_ERR_END_OF_FILE) {
+      report_handler_error(table, error);
+      return true;
+    }
+    if (end_error != 0) {
+      report_handler_error(table, end_error);
+      return true;
+    }
+  }
+  if (scanned == 0) sum->no_rows_in_result();
+
+  THD_STAGE_INFO(thd, stage_executing);
+  lex->set_exec_completed();
+  Query_result *const result = ag.result;
+  if (result->start_execution(thd)) return true;
+  mem_root_deque<Item *> *const fields =
+      &lex->unit->first_query_block()->fields;
+  if (result->send_result_set_metadata(
+          thd, *fields, Protocol::SEND_NUM_ROWS | Protocol::SEND_EOF))
+    return true;
+  thd->get_stmt_da()->reset_current_row_for_condition();
+  thd->inc_examined_row_count(scanned);
+  if (result->send_data(thd, *fields)) return true;
+  thd->get_stmt_da()->inc_current_row_for_condition();
+  thd->current_found_rows = 1;
+  if (result->send_eof(thd)) return true;
+  notify_plugins_after_select(thd, lex->m_sql_cmd);
+  return false;
+}
+
 }  // namespace
 
 bool Sql_cmd_select::execute_inner(THD *thd) {
@@ -1681,6 +1911,10 @@ bool Sql_cmd_select::execute_inner(THD *thd) {
   Sp_eq_join js;
   if (find_sp_eq_join(thd, lex, &js)) {
     return execute_sp_eq_join(thd, lex, js);
+  }
+  Sp_prefix_agg ag;
+  if (find_sp_prefix_agg(thd, lex, &ag)) {
+    return execute_sp_prefix_agg(thd, lex, ag);
   }
   return Sql_cmd_dml::execute_inner(thd);
 }
