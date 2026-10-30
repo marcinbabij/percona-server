@@ -1347,6 +1347,59 @@ class THD : public MDL_context_owner,
   */
   collation_unordered_map<std::string, unique_ptr_with_deleter<user_var_entry>>
       user_vars{system_charset_info, key_memory_user_var_entry};
+
+  /*
+    Names resolved in this session. The map above hashes every lookup with
+    the collation, and other threads do not free an entry before
+    user_vars.clear(). A hit skips that hash and LOCK_thd_data.
+  */
+  static constexpr uint k_user_var_cache_slots = 24;
+  struct User_var_cache_slot {
+    uint len{0};
+    char name[64]{};
+    user_var_entry *entry{nullptr};
+  };
+  User_var_cache_slot m_user_var_cache[k_user_var_cache_slots]{};
+  uint m_user_var_cache_hand{0};
+
+  user_var_entry *find_user_var_cache(const char *name, size_t length) {
+    if (length >= sizeof(User_var_cache_slot::name)) return nullptr;
+    for (uint i = 0; i < k_user_var_cache_slots; ++i) {
+      const User_var_cache_slot &slot = m_user_var_cache[i];
+      if (slot.entry != nullptr && slot.len == length &&
+          memcmp(slot.name, name, length) == 0)
+        return slot.entry;
+    }
+    return nullptr;
+  }
+
+  void remember_user_var_cache(const char *name, size_t length,
+                               user_var_entry *entry) {
+    if (entry == nullptr || length == 0 ||
+        length >= sizeof(User_var_cache_slot::name))
+      return;
+    for (uint i = 0; i < k_user_var_cache_slots; ++i) {
+      User_var_cache_slot &slot = m_user_var_cache[i];
+      if (slot.entry != nullptr && slot.len == length &&
+          memcmp(slot.name, name, length) == 0) {
+        slot.entry = entry;
+        return;
+      }
+    }
+    User_var_cache_slot &slot =
+        m_user_var_cache[m_user_var_cache_hand++ % k_user_var_cache_slots];
+    slot.len = static_cast<uint>(length);
+    memcpy(slot.name, name, length);
+    slot.entry = entry;
+  }
+
+  void clear_user_var_cache() {
+    for (uint i = 0; i < k_user_var_cache_slots; ++i) {
+      m_user_var_cache[i].entry = nullptr;
+      m_user_var_cache[i].len = 0;
+    }
+    m_user_var_cache_hand = 0;
+  }
   struct rand_struct rand;              // used for authentication
   struct System_variables variables;    // Changeable local variables
   struct System_status_var status_var;  // Per thread statistic vars

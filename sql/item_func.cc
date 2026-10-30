@@ -6321,6 +6321,20 @@ static user_var_entry *get_variable(THD *thd, const Name_string &name,
   return entry;
 }
 
+static user_var_entry *get_variable_cached(THD *thd, const Name_string &name,
+                                           const CHARSET_INFO *cs) {
+  if (user_var_entry *cached =
+          thd->find_user_var_cache(name.ptr(), name.length()))
+    return cached;
+
+  mysql_mutex_lock(&thd->LOCK_thd_data);
+  user_var_entry *entry = get_variable(thd, name, cs);
+  mysql_mutex_unlock(&thd->LOCK_thd_data);
+  if (entry != nullptr)
+    thd->remember_user_var_cache(name.ptr(), name.length(), entry);
+  return entry;
+}
+
 void Item_func_set_user_var::cleanup() {
   Item_func::cleanup();
   /*
@@ -6344,11 +6358,7 @@ bool Item_func_set_user_var::set_entry(THD *thd, bool create_if_not_exists) {
                    : args[0]->collation.collation)
             : nullptr;
 
-    /* Protects thd->user_vars. */
-    mysql_mutex_lock(&thd->LOCK_thd_data);
-    entry = get_variable(thd, name, cs);
-    mysql_mutex_unlock(&thd->LOCK_thd_data);
-
+    entry = get_variable_cached(thd, name, cs);
     if (entry == nullptr) return true;
   }
 
@@ -7083,10 +7093,7 @@ static int get_var_with_binlog(THD *thd, enum_sql_command sql_command,
   Binlog_user_var_event *user_var_event;
   user_var_entry *var_entry;
 
-  /* Protects thd->user_vars. */
-  mysql_mutex_lock(&thd->LOCK_thd_data);
-  var_entry = get_variable(thd, name, nullptr);
-  mysql_mutex_unlock(&thd->LOCK_thd_data);
+  var_entry = get_variable_cached(thd, name, nullptr);
 
   *out_entry = var_entry;
 
@@ -7140,9 +7147,7 @@ static int get_var_with_binlog(THD *thd, enum_sql_command sql_command,
       return 1;
     }
     thd->lex = sav_lex;
-    mysql_mutex_lock(&thd->LOCK_thd_data);
-    var_entry = get_variable(thd, name, nullptr);
-    mysql_mutex_unlock(&thd->LOCK_thd_data);
+    var_entry = get_variable_cached(thd, name, nullptr);
 
     *out_entry = var_entry;
     if (var_entry == nullptr) return 1;
@@ -7220,9 +7225,7 @@ bool Item_func_get_user_var::resolve_type(THD *thd) {
   used_tables_cache =
       thd->lex->locate_var_assignment(name) ? RAND_TABLE_BIT : INNER_TABLE_BIT;
 
-  mysql_mutex_lock(&thd->LOCK_thd_data);
-  var_entry = get_variable(thd, name, nullptr);
-  mysql_mutex_unlock(&thd->LOCK_thd_data);
+  var_entry = get_variable_cached(thd, name, nullptr);
 
   if (var_entry != nullptr) {
     // Variable exists - assign type information from the entry.
