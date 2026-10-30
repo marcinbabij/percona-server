@@ -1212,7 +1212,10 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
       dst[i + 1] = end;
       flags |= end & REC_OFFS_EXTERNAL;
     };
-    rec_walk_comp_layout<true>(layout, n, nulls, layout_lens, save);
+    if (n_null == 0)
+      rec_walk_comp_layout<false>(layout, n, nulls, layout_lens, save);
+    else
+      rec_walk_comp_layout<true>(layout, n, nulls, layout_lens, save);
     dst[0] = (rec - (layout_lens + 1)) | flags;
 #ifdef UNIV_DEBUG
     layout_offsets.assign(dst, dst + n + 1);
