@@ -523,8 +523,9 @@ static int update_integer_primary_key(
   } else if (error != 0) {
     table->file->print_error(error, MYF(0));
     return -1;
-  } else if (table->file->was_semi_consistent_read() || cond->val_int() == 0) {
-    if (thd->is_error()) return -1;
+  } else if (table->file->was_semi_consistent_read()) {
+    /* The key was built from the WHERE equalities, so a current row
+    with that key satisfies the condition. */
     table->file->unlock_row();
   } else {
     thd->inc_examined_row_count(1);
