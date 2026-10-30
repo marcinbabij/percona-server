@@ -1335,26 +1335,20 @@ bool find_sp_point_select(THD *thd, LEX *lex, Sp_point_select *ps) {
 }
 
 /**
-  Executes a statement found by find_sp_point_select() as the optimizer and
-  the executor would: the row is read as a constant table by an exact lookup
-  on the primary key, its columns are assigned to the variables, and no row
-  or an out-of-range key value (which cannot match) gives the "no data"
-  warning.
+  Exact primary-key read used by the stored-program point paths.
 
-  @param thd  thread
-  @param lex  the statement
-  @param ps   the table, result and key values
+  @param thd     thread
+  @param table   InnoDB table
+  @param values  one integer value per primary key part
 
-  @returns true on error
+  @returns 0 if the row is in record[0], HA_ERR_KEY_NOT_FOUND if it is not
+           (NULL, out of range, or no such key), -1 if thd has an error or
+           the handler failed (already reported)
 */
-bool execute_sp_point_select(THD *thd, LEX *lex, const Sp_point_select &ps) {
-  TABLE *const table = ps.table;
+int sp_point_fetch(THD *thd, TABLE *table, Item *const *values) {
   const uint keynr = table->s->primary_key;
   const KEY *const key = &table->key_info[keynr];
   const uint n_parts = key->user_defined_key_parts;
-
-  THD_STAGE_INFO(thd, stage_executing);
-  DEBUG_SYNC(thd, "before_join_exec");
 
   /* Build the key as construct_lookup() would; a NULL or a value out of the
   range of its column matches no row. The image of a NOT NULL integer key part
@@ -1364,9 +1358,9 @@ bool execute_sp_point_select(THD *thd, LEX *lex, const Sp_point_select &ps) {
   bool impossible = false;
   for (uint i = 0; i < n_parts; ++i) {
     const KEY_PART_INFO *const part = &key->key_part[i];
-    Item *const value = ps.values[i];
+    Item *const value = values[i];
     const longlong v = value->val_int();
-    if (thd->is_error()) return true;
+    if (thd->is_error()) return -1;
     if (value->null_value ||
         !int_value_fits_field(part->field, v, value->unsigned_flag)) {
       impossible = true;
@@ -1395,34 +1389,54 @@ bool execute_sp_point_select(THD *thd, LEX *lex, const Sp_point_select &ps) {
     key_pos += part->store_length;
   }
 
-  int error = HA_ERR_KEY_NOT_FOUND;
-  if (!impossible) {
-    assert(static_cast<uint>(key_pos - key_buff) == key->key_length);
+  if (impossible) return HA_ERR_KEY_NOT_FOUND;
+  assert(static_cast<uint>(key_pos - key_buff) == key->key_length);
 
-    /* As join_read_const_table(): read only the index if it covers the
-    selected columns and the read does not lock for writing. */
-    if (!table->key_read && table->covering_keys.is_set(keynr) &&
-        !table->no_keyread &&
-        static_cast<int>(table->reginfo.lock_type) <=
-            static_cast<int>(TL_READ_HIGH_PRIORITY)) {
-      table->set_keyread(true);
-    }
-    error = table->file->ha_index_init(keynr, false);
-    if (error == 0) {
-      error = table->file->ha_index_read_map(table->record[0], key_buff,
-                                             make_prev_keypart_map(n_parts),
-                                             HA_READ_KEY_EXACT);
-      const int end_error = table->file->ha_index_end();
-      if (error == 0) error = end_error;
-    }
-    table->set_keyread(false);
+  /* As join_read_const_table(): read only the index if it covers the
+  selected columns and the read does not lock for writing. */
+  const bool keyread = !table->key_read && table->covering_keys.is_set(keynr) &&
+                       !table->no_keyread &&
+                       static_cast<int>(table->reginfo.lock_type) <=
+                           static_cast<int>(TL_READ_HIGH_PRIORITY);
+  if (keyread) table->set_keyread(true);
+  int error = table->file->ha_index_init(keynr, false);
+  if (error == 0) {
+    error = table->file->ha_index_read_map(table->record[0], key_buff,
+                                           make_prev_keypart_map(n_parts),
+                                           HA_READ_KEY_EXACT);
+    const int end_error = table->file->ha_index_end();
+    if (error == 0) error = end_error;
   }
-
+  if (keyread) table->set_keyread(false);
   if (error != 0 && error != HA_ERR_KEY_NOT_FOUND &&
       error != HA_ERR_END_OF_FILE) {
     report_handler_error(table, error);
-    return true;
+    return -1;
   }
+  return error;
+}
+
+/**
+  Executes a statement found by find_sp_point_select() as the optimizer and
+  the executor would: the row is read as a constant table by an exact lookup
+  on the primary key, its columns are assigned to the variables, and no row
+  or an out-of-range key value (which cannot match) gives the "no data"
+  warning.
+
+  @param thd  thread
+  @param lex  the statement
+  @param ps   the table, result and key values
+
+  @returns true on error
+*/
+bool execute_sp_point_select(THD *thd, LEX *lex, const Sp_point_select &ps) {
+  TABLE *const table = ps.table;
+
+  THD_STAGE_INFO(thd, stage_executing);
+  DEBUG_SYNC(thd, "before_join_exec");
+
+  const int error = sp_point_fetch(thd, table, ps.values);
+  if (error < 0) return true;
   const bool found = error == 0;
 
   lex->set_exec_completed();
@@ -1450,12 +1464,184 @@ bool execute_sp_point_select(THD *thd, LEX *lex, const Sp_point_select &ps) {
   return false;
 }
 
+/**
+  Two-table form of Sp_point_select: each table is read by its full integer
+  primary key. NewOrder's customer/warehouse lookup is this shape.
+*/
+struct Sp_eq_join {
+  TABLE *table[2];
+  Item *values[2][MAX_REF_PARTS];
+  Query_dumpvar *result;
+};
+
+/** True when tr can be read by an integer primary-key point lookup. */
+bool sp_point_table(const Table_ref *tr) {
+  const TABLE *const table = tr->table;
+  if (table == nullptr || !tr->is_base_table() || tr->outer_join ||
+      tr->join_cond() != nullptr || tr->index_hints != nullptr ||
+      tr->opt_hints_table != nullptr ||
+      tr->lock_descriptor().action != THR_DEFAULT ||
+      table->file->ht->db_type != DB_TYPE_INNODB ||
+      table->part_info != nullptr || table->vfield != nullptr ||
+      table->s->tmp_table != NO_TMP_TABLE || table->s->primary_key == MAX_KEY) {
+    return false;
+  }
+  const KEY *const key = &table->key_info[table->s->primary_key];
+  if (key->user_defined_key_parts > MAX_REF_PARTS) return false;
+  for (uint i = 0; i < key->user_defined_key_parts; ++i) {
+    const KEY_PART_INFO *part = &key->key_part[i];
+    if (!is_int_field_type(part->field->type()) || part->field->is_nullable() ||
+        part->length != part->field->key_length()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+  SELECT ... INTO from two InnoDB tables, each restricted by equalities on
+  every integer primary key part and by nothing else. The predicates are all
+  in the WHERE clause (a comma join). A column-to-column predicate does not
+  match and the statement stays on the optimizer.
+*/
+bool find_sp_eq_join(THD *thd, LEX *lex, Sp_eq_join *js) {
+  if (thd->sp_runtime_ctx == nullptr || lex->is_explain() ||
+      thd->opt_trace.is_started() || lex->using_secondary_engine() ||
+      thd->secondary_engine_optimization() ==
+          Secondary_engine_optimization::SECONDARY) {
+    return false;
+  }
+  Query_expression *const unit = lex->unit;
+  if (!unit->is_simple()) return false;
+  Query_block *const qb = unit->first_query_block();
+  if (qb->leaf_table_count != 2 || qb->is_grouped() || qb->is_ordered() ||
+      qb->having_cond() != nullptr || qb->has_windows() || qb->has_limit() ||
+      qb->offset_limit != nullptr || qb->get_limit(thd) == 0 ||
+      qb->first_inner_query_expression() != nullptr ||
+      (qb->opt_hints_qb != nullptr && !qb->opt_hints_qb->is_empty()) ||
+      qb->has_ft_funcs() ||
+      (qb->active_options() & (SELECT_DISTINCT | OPTION_FOUND_ROWS |
+                               OPTION_BUFFER_RESULT | SELECT_NO_UNLOCK)) != 0) {
+    return false;
+  }
+  js->result = dynamic_cast<Query_dumpvar *>(unit->query_result());
+  if (js->result == nullptr) return false;
+
+  Table_ref *const t0 = qb->leaf_tables;
+  Table_ref *const t1 = t0->next_leaf;
+  if (t1 == nullptr || t1->next_leaf != nullptr || !sp_point_table(t0) ||
+      !sp_point_table(t1) || t0->table == t1->table) {
+    return false;
+  }
+  js->table[0] = t0->table;
+  js->table[1] = t1->table;
+
+  for (Item *item : VisibleFields(qb->fields)) {
+    if (item->type() != Item::FIELD_ITEM) return false;
+    Field *f = down_cast<Item_field *>(item)->field;
+    if (f == nullptr || (f->table != js->table[0] && f->table != js->table[1])) {
+      return false;
+    }
+  }
+
+  uint npart[2];
+  uint n_eq = 0;
+  for (int t = 0; t < 2; ++t) {
+    npart[t] = js->table[t]->key_info[js->table[t]->s->primary_key]
+                   .user_defined_key_parts;
+    n_eq += npart[t];
+    for (uint i = 0; i < npart[t]; ++i) js->values[t][i] = nullptr;
+  }
+
+  Item *const where = qb->where_cond();
+  if (where == nullptr) return false;
+  List<Item> *conds = nullptr;
+  if (where->type() == Item::COND_ITEM) {
+    if (down_cast<Item_cond *>(where)->functype() != Item_func::COND_AND_FUNC) {
+      return false;
+    }
+    conds = down_cast<Item_cond *>(where)->argument_list();
+    if (conds->size() != n_eq) return false;
+  } else if (n_eq != 1) {
+    return false;
+  }
+
+  auto bind = [&](Item *cond) {
+    for (int t = 0; t < 2; ++t) {
+      Field *field;
+      Item *value;
+      if (!match_int_column_equality(cond, js->table[t], &field, &value)) {
+        continue;
+      }
+      const KEY *key = &js->table[t]->key_info[js->table[t]->s->primary_key];
+      for (uint i = 0; i < npart[t]; ++i) {
+        if (key->key_part[i].field->field_index() == field->field_index()) {
+          if (js->values[t][i] != nullptr) return false;
+          js->values[t][i] = value;
+          return true;
+        }
+      }
+      return false;
+    }
+    return false;
+  };
+  if (conds != nullptr) {
+    for (Item &cond : *conds) {
+      if (!bind(&cond)) return false;
+    }
+  } else if (!bind(where)) {
+    return false;
+  }
+  for (int t = 0; t < 2; ++t) {
+    for (uint i = 0; i < npart[t]; ++i) {
+      if (js->values[t][i] == nullptr) return false;
+    }
+  }
+  return true;
+}
+
+/** Two primary-key reads, then the same SELECT ... INTO send as one table. */
+bool execute_sp_eq_join(THD *thd, LEX *lex, const Sp_eq_join &js) {
+  THD_STAGE_INFO(thd, stage_executing);
+  DEBUG_SYNC(thd, "before_join_exec");
+
+  const int error0 = sp_point_fetch(thd, js.table[0], js.values[0]);
+  if (error0 < 0) return true;
+  const int error1 = sp_point_fetch(thd, js.table[1], js.values[1]);
+  if (error1 < 0) return true;
+  const bool found = error0 == 0 && error1 == 0;
+
+  lex->set_exec_completed();
+  Query_result *const result = js.result;
+  if (result->start_execution(thd)) return true;
+  mem_root_deque<Item *> *const fields =
+      &lex->unit->first_query_block()->fields;
+  if (result->send_result_set_metadata(
+          thd, *fields, Protocol::SEND_NUM_ROWS | Protocol::SEND_EOF)) {
+    return true;
+  }
+  thd->get_stmt_da()->reset_current_row_for_condition();
+  if (found) {
+    thd->inc_examined_row_count(2);
+    if (result->send_data(thd, *fields)) return true;
+    thd->get_stmt_da()->inc_current_row_for_condition();
+  }
+  thd->current_found_rows = found ? 1 : 0;
+  if (result->send_eof(thd)) return true;
+  notify_plugins_after_select(thd, lex->m_sql_cmd);
+  return false;
+}
+
 }  // namespace
 
 bool Sql_cmd_select::execute_inner(THD *thd) {
   Sp_point_select ps;
   if (find_sp_point_select(thd, lex, &ps)) {
     return execute_sp_point_select(thd, lex, ps);
+  }
+  Sp_eq_join js;
+  if (find_sp_eq_join(thd, lex, &js)) {
+    return execute_sp_eq_join(thd, lex, js);
   }
   return Sql_cmd_dml::execute_inner(thd);
 }
