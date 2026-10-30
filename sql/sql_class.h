@@ -1780,6 +1780,9 @@ class THD : public MDL_context_owner,
     allocated) strings, which memory won't go away over time.
   */
   const char *m_proc_info;
+  void enter_stage_slow(const PSI_stage_info *stage, PSI_stage_info *old_stage,
+                        const char *calling_func, const char *calling_file,
+                        const unsigned int calling_line) SUPPRESS_TSAN;
   /**
     Return the m_proc_info, possibly using the string of an older
     server release, according to @@terminology_use_previous.
@@ -1796,7 +1799,19 @@ class THD : public MDL_context_owner,
   // See comment in THD::enter_cond about why SUPPRESS_TSAN is needed.
   void enter_stage(const PSI_stage_info *stage, PSI_stage_info *old_stage,
                    const char *calling_func, const char *calling_file,
-                   const unsigned int calling_line) SUPPRESS_TSAN;
+                   const unsigned int calling_line) SUPPRESS_TSAN {
+    /* Repeated stage. The process list already shows it. */
+    if (stage != nullptr && stage->m_key == m_current_stage_key &&
+        stage->m_name == m_proc_info) {
+      if (old_stage != nullptr) {
+        old_stage->m_key = m_current_stage_key;
+        old_stage->m_name = m_proc_info;
+      }
+      return;
+    }
+    enter_stage_slow(stage, old_stage, calling_func, calling_file,
+                     calling_line);
+  }
   const char *proc_info() const { return m_proc_info; }
   /**
     Return the m_proc_info, possibly using the string of an older
