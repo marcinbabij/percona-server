@@ -874,8 +874,8 @@ THD::THD(bool enable_plugins)
   profiling->set_thd(this);
 #endif
   m_user_connect = nullptr;
-  user_vars.clear();
   clear_user_var_cache();
+  user_vars.clear();
 
   sp_proc_cache = nullptr;
   sp_func_cache = nullptr;
@@ -1321,8 +1321,8 @@ void THD::cleanup_connection(void) {
   init();
   set_protocol_dependent_variables(m_protocol);
   stmt_map.reset();
-  user_vars.clear();
   clear_user_var_cache();
+  user_vars.clear();
   sp_cache_clear(&sp_proc_cache);
   sp_cache_clear(&sp_func_cache);
 
@@ -1432,8 +1432,8 @@ void THD::cleanup(void) {
 
   /* Protects user_vars. */
   mysql_mutex_lock(&LOCK_thd_data);
-  user_vars.clear();
   clear_user_var_cache();
+  user_vars.clear();
   mysql_mutex_unlock(&LOCK_thd_data);
 
   /*

@@ -1405,7 +1405,12 @@ class THD : public MDL_context_owner,
       m_user_var_cache[i].len = 0;
     }
     m_user_var_cache_hand = 0;
+    /* Items keep a pointer at this epoch. Bump before the entries are
+    freed so a later resolve will not touch them. */
+    if (++m_user_var_epoch == 0) ++m_user_var_epoch;
   }
+  /** Bumped by clear_user_var_cache(). 0 is never a live epoch. */
+  uint64_t m_user_var_epoch{1};
   struct rand_struct rand;              // used for authentication
   struct System_variables variables;    // Changeable local variables
   struct System_status_var status_var;  // Per thread statistic vars
