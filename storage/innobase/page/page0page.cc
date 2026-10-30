@@ -507,9 +507,13 @@ static bool rec_comp_ordinary_physical_size(const rec_t *rec,
 
   const byte *nulls = rec - (REC_N_NEW_EXTRA_BYTES + 1);
   const byte *lens = nulls - UT_BITS_IN_BYTES(index->n_nullable);
-  *data = rec_walk_comp_layout<true>(index->rec_cache.layout,
-                                     dict_index_get_n_fields(index), nulls, lens,
-                                     [](size_t, size_t) {});
+  const size_t n = dict_index_get_n_fields(index);
+  const auto *ends = index->rec_cache.fixed_field_ends;
+  /* An all-fixed record without NULLs has no length bytes to decode. */
+  *data = ends != nullptr && rec_offs_nulls_clear(nulls, index->n_nullable)
+              ? ends[n - 1]
+              : rec_walk_comp_layout<true>(index->rec_cache.layout, n, nulls,
+                                           lens, [](size_t, size_t) {});
   *extra = static_cast<size_t>(rec - (lens + 1));
   return true;
 }
