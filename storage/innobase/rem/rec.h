@@ -1195,50 +1195,82 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
     ulint null_mask = 1;
     const ulint n = rec_offs_n_fields(offsets);
 
-    for (ulint i = 0; i < n; i++) {
-      const uint16_t entry = layout[i];
-      ulint len;
+    if (n_null == 0) {
+      /* No null bitmap. Skip the per-field nullable test. */
+      for (ulint i = 0; i < n; i++) {
+        const uint16_t entry = layout[i];
+        const ulint fixed_len = entry & REC_LAYOUT_FIXED_LEN_MASK;
+        ulint len;
 
-      if (entry & REC_LAYOUT_NULLABLE) {
-        if (UNIV_UNLIKELY(!(byte)null_mask)) {
-          layout_nulls--;
-          null_mask = 1;
-        }
-
-        if (*layout_nulls & null_mask) {
-          null_mask <<= 1;
-          rec_offs_base(offsets)[i + 1] = offs | REC_OFFS_SQL_NULL;
-          continue;
-        }
-        null_mask <<= 1;
-      }
-
-      const ulint fixed_len = entry & REC_LAYOUT_FIXED_LEN_MASK;
-
-      if (fixed_len != 0) {
-        len = offs += fixed_len;
-      } else {
-        len = *layout_lens--;
-
-        if ((entry & REC_LAYOUT_BIG_COL) && (len & 0x80)) {
-          /* 1exxxxxxx xxxxxxxx */
-          len <<= 8;
-          len |= *layout_lens--;
-
-          offs += len & 0x3fff;
-          if (UNIV_UNLIKELY(len & 0x4000)) {
-            ut_ad(index->is_clustered());
-            any_ext = REC_OFFS_EXTERNAL;
-            len = offs | REC_OFFS_EXTERNAL;
-          } else {
-            len = offs;
-          }
+        if (fixed_len != 0) {
+          len = offs += fixed_len;
         } else {
-          len = offs += len;
-        }
-      }
+          len = *layout_lens--;
 
-      rec_offs_base(offsets)[i + 1] = len;
+          if ((entry & REC_LAYOUT_BIG_COL) && (len & 0x80)) {
+            len <<= 8;
+            len |= *layout_lens--;
+            offs += len & 0x3fff;
+            if (UNIV_UNLIKELY(len & 0x4000)) {
+              ut_ad(index->is_clustered());
+              any_ext = REC_OFFS_EXTERNAL;
+              len = offs | REC_OFFS_EXTERNAL;
+            } else {
+              len = offs;
+            }
+          } else {
+            len = offs += len;
+          }
+        }
+
+        rec_offs_base(offsets)[i + 1] = len;
+      }
+    } else {
+      for (ulint i = 0; i < n; i++) {
+        const uint16_t entry = layout[i];
+        ulint len;
+
+        if (entry & REC_LAYOUT_NULLABLE) {
+          if (UNIV_UNLIKELY(!(byte)null_mask)) {
+            layout_nulls--;
+            null_mask = 1;
+          }
+
+          if (*layout_nulls & null_mask) {
+            null_mask <<= 1;
+            rec_offs_base(offsets)[i + 1] = offs | REC_OFFS_SQL_NULL;
+            continue;
+          }
+          null_mask <<= 1;
+        }
+
+        const ulint fixed_len = entry & REC_LAYOUT_FIXED_LEN_MASK;
+
+        if (fixed_len != 0) {
+          len = offs += fixed_len;
+        } else {
+          len = *layout_lens--;
+
+          if ((entry & REC_LAYOUT_BIG_COL) && (len & 0x80)) {
+            /* 1exxxxxxx xxxxxxxx */
+            len <<= 8;
+            len |= *layout_lens--;
+
+            offs += len & 0x3fff;
+            if (UNIV_UNLIKELY(len & 0x4000)) {
+              ut_ad(index->is_clustered());
+              any_ext = REC_OFFS_EXTERNAL;
+              len = offs | REC_OFFS_EXTERNAL;
+            } else {
+              len = offs;
+            }
+          } else {
+            len = offs += len;
+          }
+        }
+
+        rec_offs_base(offsets)[i + 1] = len;
+      }
     }
 
     *rec_offs_base(offsets) =
