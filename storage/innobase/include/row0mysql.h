@@ -706,6 +706,14 @@ struct row_prebuilt_t {
   /** prebuilt dtuple used in selects where the end of range is known */
   dtuple_t *m_stop_tuple;
 
+  /** Index whose column types already fill search_tuple and m_stop_tuple.
+  Zeroed with the prebuilt struct. index_read() narrows n_fields and does
+  not change those types. */
+  const dict_index_t *tuple_types_index;
+
+  /** index->n_fields at the time tuple_types_index was recorded. */
+  ulint tuple_types_n_fields;
+
   /** Set to true in row_search_mvcc when a row matching exactly the length and
   value of stop_tuple was found, so that the next iteration of row_search_mvcc
   knows it can simply return DB_RECORD_NOT_FOUND. If true, then for sure, at
@@ -948,10 +956,19 @@ struct row_prebuilt_t {
   /** Counts how many elements of @see new_rec_lock[] array are set to true. */
   size_t new_rec_locks_count() const { return new_rec_lock.count(); }
 
-  /** Initializes search_tuple and m_stop_tuple shape so they match the index */
+  /** Initializes search_tuple and m_stop_tuple shape so they match the index.
+  The column types are copied once per index. A later call for the same index
+  only restores n_fields, which index_read() narrows to the key length. */
   void init_search_tuples_types() {
+    if (tuple_types_index == index && tuple_types_n_fields == index->n_fields) {
+      dtuple_set_n_fields(search_tuple, index->n_fields);
+      dtuple_set_n_fields(m_stop_tuple, index->n_fields);
+      return;
+    }
     init_tuple_types(search_tuple);
     init_tuple_types(m_stop_tuple);
+    tuple_types_index = index;
+    tuple_types_n_fields = index->n_fields;
   }
 
   /** Resets both search_tuple and m_stop_tuple */
