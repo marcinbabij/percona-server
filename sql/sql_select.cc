@@ -1265,7 +1265,8 @@ bool sp_select_table(const Table_ref *tr) {
   return table != nullptr && tr->is_base_table() && !tr->outer_join &&
          tr->join_cond() == nullptr && !tr->has_tablesample() &&
          tr->index_hints == nullptr && tr->opt_hints_table == nullptr &&
-         tr->lock_descriptor().action == THR_DEFAULT &&
+         (tr->lock_descriptor().action == THR_DEFAULT ||
+          tr->lock_descriptor().action == THR_WAIT) &&
          table->file->ht->db_type == DB_TYPE_INNODB &&
          table->part_info == nullptr && table->vfield == nullptr &&
          table->s->tmp_table == NO_TMP_TABLE;
