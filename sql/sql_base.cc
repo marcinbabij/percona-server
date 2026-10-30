@@ -10637,9 +10637,23 @@ bool fill_record(THD *thd, TABLE *table, Field **ptr,
       set_field_to_null_with_conversions()). So evaluation of this flag can't
       be moved outside of fill_record(), to be done once per statement.
     */
-    if (value->save_in_field(field, false) ==
-            TYPE_ERR_NULL_CONSTRAINT_VIOLATION ||
-        thd->is_error())
+    type_conversion_status store_rc;
+    if (value->result_type() == INT_RESULT &&
+        field->result_type() == INT_RESULT) {
+      const longlong nr = value->val_int();
+      if (thd->is_error()) return true;
+      if (!value->null_value) {
+        field->set_notnull();
+        store_rc = field->store(nr, value->unsigned_flag);
+        if (store_rc == TYPE_OK && thd->is_error())
+          store_rc = TYPE_ERR_BAD_VALUE;
+      } else {
+        store_rc = value->save_in_field(field, false);
+      }
+    } else {
+      store_rc = value->save_in_field(field, false);
+    }
+    if (store_rc == TYPE_ERR_NULL_CONSTRAINT_VIOLATION || thd->is_error())
       return true;
   }
 
