@@ -1285,8 +1285,10 @@ bool is_sp_point_query(THD *thd, LEX *lex) {
   return qb->leaf_table_count >= 1 && qb->leaf_table_count <= 2 &&
          !qb->is_grouped() && !qb->is_ordered() &&
          qb->having_cond() == nullptr && !qb->has_windows() &&
-         qb->offset_limit == nullptr && !qb->has_limit() &&
-         qb->get_limit(thd) != 0 &&
+         qb->offset_limit == nullptr && qb->get_limit(thd) != 0 &&
+         (!qb->has_limit() ||
+          (qb->leaf_table_count == 1 && qb->select_limit->const_item() &&
+           qb->get_limit(thd) == 1)) &&
          qb->first_inner_query_expression() == nullptr && !qb->has_ft_funcs() &&
          (qb->opt_hints_qb == nullptr || qb->opt_hints_qb->is_empty()) &&
          !(qb->active_options() & (SELECT_DISTINCT | OPTION_FOUND_ROWS |
@@ -1336,7 +1338,7 @@ bool Sql_cmd_select::execute_inner(THD *thd) {
   if (!bind_sp_point_keys(qb->where_cond(), used))
     return Sql_cmd_dml::execute_inner(thd);
   for (const Sp_point_key &key : used) {
-    if (!key.full()) return Sql_cmd_dml::execute_inner(thd);
+    if (!key.full() && !qb->has_limit()) return Sql_cmd_dml::execute_inner(thd);
   }
   for (Item *item : qb->visible_fields()) {
     if (item->type() != Item::FIELD_ITEM)
