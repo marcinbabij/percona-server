@@ -2517,6 +2517,7 @@ static void dict_index_build_rec_layout(dict_index_t *index) {
   auto *const layout = static_cast<uint16_t *>(
       mem_heap_alloc(index->heap, n_fields * sizeof(uint16_t)));
 
+  bool all_fixed = n_fields != 0 && n_fields <= REC_MAX_N_FIELDS;
   for (size_t i = 0; i < n_fields; i++) {
     const dict_field_t *field = index->get_field(i);
     const dict_col_t *col = field->col;
@@ -2530,10 +2531,21 @@ static void dict_index_build_rec_layout(dict_index_t *index) {
       entry |= REC_LAYOUT_BIG_COL;
     }
 
+    all_fixed &= field->fixed_len != 0;
     layout[i] = entry;
   }
 
   index->rec_cache.layout = layout;
+
+  if (all_fixed) {
+    auto *ends = static_cast<ulint *>(mem_heap_alloc(index->heap, n_fields * sizeof(ulint)));
+    size_t end = 0;
+    for (size_t i = 0; i < n_fields; ++i) {
+      end += layout[i] & REC_LAYOUT_FIXED_LEN_MASK;
+      ends[i] = end;
+    }
+    index->rec_cache.fixed_field_ends = ends;
+  }
 
   /* The leading integer fields for cmp_dtuple_rec_with_match_low(). */
   if (dict_index_is_ibuf(index) || dict_index_is_spatial(index) ||

@@ -1098,6 +1098,18 @@ static inline enum REC_INSERT_STATE rec_init_null_and_len_comp(
   return (rec_insert_state);
 }
 
+/** True when none of the n_null nullable fields is NULL.
+The bitmap is the compact-record null bitmap: the first byte is nulls,
+further bytes lie at lower addresses, and only the low bits of the last
+byte are defined. n_null == 0 is clear. */
+static inline bool rec_offs_nulls_clear(const byte *nulls, uint16_t n_null) {
+  while (n_null > 8) {
+    if (*nulls-- != 0) return false;
+    n_null -= 8;
+  }
+  return n_null == 0 || (*nulls & ((1U << n_null) - 1)) == 0;
+}
+
 /** Decode ordinary compact fields in physical order. The length cursor moves
 back over the length bytes. The visitor receives each end offset and its
 record flags. A caller that needs only the total size can discard the ends. */
@@ -1205,6 +1217,18 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
       layout != nullptr) {
     const auto n = rec_offs_n_fields(offsets);
     auto *dst = rec_offs_base(offsets);
+    const auto *ends = index->rec_cache.fixed_field_ends;
+    if (ends != nullptr && n <= index->n_def && rec_offs_nulls_clear(nulls, n_null)) {
+      // The header size differs for temporary records. Only field ends are shared.
+      dst[0] = (rec - (lens + 1)) | REC_OFFS_COMPACT;
+      std::copy_n(ends, n, dst + 1);
+#ifndef UNIV_DEBUG
+      return;
+#else
+      layout_offsets.assign(dst, dst + n + 1);
+#endif
+    }
+
     const byte *layout_lens = lens;
     size_t flags = REC_OFFS_COMPACT;
     auto save = [&](size_t i, size_t end) {
@@ -1218,6 +1242,8 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
       rec_walk_comp_layout<true>(layout, n, nulls, layout_lens, save);
     dst[0] = (rec - (layout_lens + 1)) | flags;
 #ifdef UNIV_DEBUG
+    ut_ad(layout_offsets.empty() ||
+          std::equal(layout_offsets.begin(), layout_offsets.end(), dst));
     layout_offsets.assign(dst, dst + n + 1);
 #else
     return;

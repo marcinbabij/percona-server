@@ -1015,6 +1015,9 @@ struct rec_cache_t {
 
   /** Offsets of the leading integer fields, see n_int_key_fields. */
   uint8_t int_key_offs[REC_INT_KEY_MAX_FIELDS + 1]{};
+
+  /** Cumulative field ends when every column has fixed length and none is NULL. */
+  const ulint *fixed_field_ends{nullptr};
 };
 
 /** Maximum number of records we insert or select from intrinsic table
