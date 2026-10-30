@@ -552,6 +552,77 @@ void page_cur_search_with_match(const buf_block_t *block,
   /* Perform binary search until the lower and upper limit directory
   slots come to the distance 1 of each other */
 
+  /* Integer keys never use the extends comparison. A separate copy of the
+  two search loops calls the integer compare directly so the general
+  compare, and its offset work, stay off this path. */
+  if (int_search) {
+    while (up - low > 1) {
+      mid = (low + up) / 2;
+      slot = page_dir_get_nth_slot(page, mid);
+      mid_rec = page_dir_slot_get_rec(slot);
+      cur_matched_fields = std::min(low_matched_fields, up_matched_fields);
+#ifdef UNIV_DEBUG
+      cmp = compare_mid_rec(&cur_matched_fields);
+#else
+      cmp = int_compare(mid_rec, &cur_matched_fields);
+#endif
+      if (cmp > 0) {
+        low = mid;
+        low_matched_fields = cur_matched_fields;
+      } else if (cmp != 0) {
+        up = mid;
+        up_matched_fields = cur_matched_fields;
+      } else if (mode == PAGE_CUR_G || mode == PAGE_CUR_LE) {
+        low = mid;
+        low_matched_fields = cur_matched_fields;
+      } else {
+        up = mid;
+        up_matched_fields = cur_matched_fields;
+      }
+    }
+
+    slot = page_dir_get_nth_slot(page, low);
+    low_rec = page_dir_slot_get_rec(slot);
+    slot = page_dir_get_nth_slot(page, up);
+    up_rec = page_dir_slot_get_rec(slot);
+
+    while (page_rec_get_next_const(low_rec) != up_rec) {
+      mid_rec = page_rec_get_next_const(low_rec);
+      cur_matched_fields = std::min(low_matched_fields, up_matched_fields);
+#ifdef UNIV_DEBUG
+      cmp = compare_mid_rec(&cur_matched_fields);
+#else
+      cmp = int_compare(mid_rec, &cur_matched_fields);
+#endif
+      if (cmp > 0) {
+        low_rec = mid_rec;
+        low_matched_fields = cur_matched_fields;
+      } else if (cmp != 0) {
+        up_rec = mid_rec;
+        up_matched_fields = cur_matched_fields;
+      } else if (mode == PAGE_CUR_G || mode == PAGE_CUR_LE) {
+        if (!cur_matched_fields) cur_matched_fields = n_cmp;
+        low_rec = mid_rec;
+        low_matched_fields = cur_matched_fields;
+      } else {
+        up_rec = mid_rec;
+        up_matched_fields = cur_matched_fields;
+      }
+    }
+
+    if (mode <= PAGE_CUR_GE) {
+      page_cur_position(up_rec, block, cursor);
+    } else {
+      page_cur_position(low_rec, block, cursor);
+    }
+    *iup_matched_fields = up_matched_fields;
+    *ilow_matched_fields = low_matched_fields;
+    if (UNIV_LIKELY_NULL(heap)) {
+      mem_heap_free(heap);
+    }
+    return;
+  }
+
   while (up - low > 1) {
     mid = (low + up) / 2;
     slot = page_dir_get_nth_slot(page, mid);
