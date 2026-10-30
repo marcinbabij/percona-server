@@ -1298,6 +1298,7 @@ void THD::cleanup_connection(void) {
   set_protocol_dependent_variables(m_protocol);
   stmt_map.reset();
   user_vars.clear();
+  clear_user_var_cache();
   sp_cache_clear(&sp_proc_cache);
   sp_cache_clear(&sp_func_cache);
 
@@ -1403,6 +1404,7 @@ void THD::cleanup(void) {
   /* Protects user_vars. */
   mysql_mutex_lock(&LOCK_thd_data);
   user_vars.clear();
+  clear_user_var_cache();
   mysql_mutex_unlock(&LOCK_thd_data);
 
   /*

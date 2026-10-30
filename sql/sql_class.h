@@ -1347,6 +1347,19 @@ class THD : public MDL_context_owner,
   */
   collation_unordered_map<std::string, unique_ptr_with_deleter<user_var_entry>>
       user_vars{system_charset_info, key_memory_user_var_entry};
+
+  /// Session-local name cache. Entries live until user_vars is cleared.
+  struct User_var_cache_slot {
+    user_var_entry *entry{nullptr};
+    size_t length;
+    char name[64];
+  };
+  User_var_cache_slot m_user_var_cache[24]{};
+  uint m_user_var_cache_hand{0};
+  void clear_user_var_cache() {
+    for (auto &slot : m_user_var_cache) slot.entry = nullptr;
+    m_user_var_cache_hand = 0;
+  }
   struct rand_struct rand;              // used for authentication
   struct System_variables variables;    // Changeable local variables
   struct System_status_var status_var;  // Per thread statistic vars
