@@ -1254,6 +1254,26 @@ int Sp_point_key::read(THD *thd, uchar *buffer, uint *length) const {
 
 }  // namespace
 
+bool sp_keep_int_equalities(THD *thd, Item *cond, const Table_ref *tr,
+                            const ORDER *order) {
+  if (cond == nullptr || thd->sp_runtime_ctx == nullptr || order != nullptr ||
+      tr->is_view() || tr->table == nullptr || tr->table->vfield != nullptr ||
+      tr->check_option != nullptr || thd->lex->is_explain() ||
+      thd->opt_trace.is_started())
+    return false;
+
+  Field *field;
+  Item *value;
+  if (cond->type() != Item::COND_ITEM)
+    return sp_int_equality(cond, &field, &value);
+  Item_cond *terms = down_cast<Item_cond *>(cond);
+  if (terms->functype() != Item_func::COND_AND_FUNC) return false;
+  for (Item &term : *terms->argument_list()) {
+    if (!sp_int_equality(&term, &field, &value)) return false;
+  }
+  return true;
+}
+
 namespace {
 
 /** Match SELECT INTO shapes whose rows and result can be produced directly. */

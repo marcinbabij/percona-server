@@ -73,6 +73,10 @@ class Window;
 typedef ulonglong nested_join_map;
 typedef Mem_root_array<Func_ptr> Func_ptr_array;
 
+/// May a single-table UPDATE or DELETE keep its integer WHERE equalities?
+bool sp_keep_int_equalities(THD *thd, Item *cond, const Table_ref *table,
+                            const ORDER *order);
+
 class Sql_cmd_select : public Sql_cmd_dml {
  public:
   explicit Sql_cmd_select(Query_result *result_arg) : Sql_cmd_dml() {
