@@ -1265,7 +1265,15 @@ class THD : public MDL_context_owner,
     ALL = (LAST - 1)  // Mask selecting all properties.
   };
   void store_cached_properties(
-      cached_properties prop_mask = cached_properties::ALL);
+      cached_properties prop_mask = cached_properties::ALL) {
+    /* Hot path: the same statement asks again. Keep this in the header so
+    the call does not enter the function that reads the protocol. */
+    const auto asked = static_cast<uint32_t>(prop_mask);
+    if (m_protocol != nullptr && m_cached_properties_query_id == query_id &&
+        (m_cached_properties_mask & asked) == asked)
+      return;
+    store_cached_properties_slow(prop_mask);
+  }
 
   /* Used to execute base64 coded binlog events in MySQL server */
   Relay_log_info *rli_fake;
@@ -1574,6 +1582,7 @@ class THD : public MDL_context_owner,
   uint64_t m_cached_properties_query_id{0};
   /** Bits of cached_properties already refreshed for that query_id. */
   uint32_t m_cached_properties_mask{0};
+  void store_cached_properties_slow(cached_properties prop_mask);
   std::atomic<uint> m_cached_rw_status;
 
  public:

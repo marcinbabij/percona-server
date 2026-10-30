@@ -926,7 +926,7 @@ THD::THD(bool enable_plugins)
     variables.option_bits |= OPTION_USE_SQL_FOREIGN_KEY_HANDLING;
 }
 
-void THD::store_cached_properties(cached_properties prop_mask) {
+void THD::store_cached_properties_slow(cached_properties prop_mask) {
   DBUG_EXECUTE_IF("assert_only_current_thd_protocol_access",
                   { assert(current_thd == this); });
 
