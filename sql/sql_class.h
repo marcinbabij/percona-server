@@ -1367,22 +1367,36 @@ class THD : public MDL_context_owner,
     the collation, and other threads do not free an entry before
     user_vars.clear(). A hit skips that hash and LOCK_thd_data.
   */
-  static constexpr uint k_user_var_cache_slots = 24;
+  static constexpr uint k_user_var_cache_slots = 32;
   struct User_var_cache_slot {
     uint len{0};
+    uint hash{0};
     char name[64]{};
     user_var_entry *entry{nullptr};
   };
   User_var_cache_slot m_user_var_cache[k_user_var_cache_slots]{};
   uint m_user_var_cache_hand{0};
 
+  static uint hash_user_var_name(const char *name, size_t length) {
+    uint h = 2166136261u;
+    for (size_t i = 0; i < length; ++i) {
+      h ^= static_cast<unsigned char>(name[i]);
+      h *= 16777619u;
+    }
+    return h;
+  }
+
   user_var_entry *find_user_var_cache(const char *name, size_t length) {
-    if (length >= sizeof(User_var_cache_slot::name)) return nullptr;
-    for (uint i = 0; i < k_user_var_cache_slots; ++i) {
-      const User_var_cache_slot &slot = m_user_var_cache[i];
-      if (slot.entry != nullptr && slot.len == length &&
-          memcmp(slot.name, name, length) == 0)
-        return slot.entry;
+    if (length == 0 || length >= sizeof(User_var_cache_slot::name))
+      return nullptr;
+    const uint h = hash_user_var_name(name, length);
+    const uint slot = h & (k_user_var_cache_slots - 1);
+    for (uint n = 0; n < 2; ++n) {
+      const User_var_cache_slot &s =
+          m_user_var_cache[(slot + n) & (k_user_var_cache_slots - 1)];
+      if (s.entry != nullptr && s.hash == h && s.len == length &&
+          memcmp(s.name, name, length) == 0)
+        return s.entry;
     }
     return nullptr;
   }
@@ -1392,19 +1406,26 @@ class THD : public MDL_context_owner,
     if (entry == nullptr || length == 0 ||
         length >= sizeof(User_var_cache_slot::name))
       return;
-    for (uint i = 0; i < k_user_var_cache_slots; ++i) {
-      User_var_cache_slot &slot = m_user_var_cache[i];
-      if (slot.entry != nullptr && slot.len == length &&
-          memcmp(slot.name, name, length) == 0) {
-        slot.entry = entry;
+    const uint h = hash_user_var_name(name, length);
+    const uint slot = h & (k_user_var_cache_slots - 1);
+    uint free_n = 2;
+    for (uint n = 0; n < 2; ++n) {
+      User_var_cache_slot &s =
+          m_user_var_cache[(slot + n) & (k_user_var_cache_slots - 1)];
+      if (s.entry != nullptr && s.hash == h && s.len == length &&
+          memcmp(s.name, name, length) == 0) {
+        s.entry = entry;
         return;
       }
+      if (s.entry == nullptr && free_n == 2) free_n = n;
     }
-    User_var_cache_slot &slot =
-        m_user_var_cache[m_user_var_cache_hand++ % k_user_var_cache_slots];
-    slot.len = static_cast<uint>(length);
-    memcpy(slot.name, name, length);
-    slot.entry = entry;
+    User_var_cache_slot &dest =
+        m_user_var_cache[(slot + (free_n == 2 ? 0 : free_n)) &
+                         (k_user_var_cache_slots - 1)];
+    dest.len = static_cast<uint>(length);
+    dest.hash = h;
+    memcpy(dest.name, name, length);
+    dest.entry = entry;
   }
 
   void clear_user_var_cache() {
