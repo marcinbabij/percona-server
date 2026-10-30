@@ -537,6 +537,53 @@ ulint rec_get_converted_size_comp(
       less fields when it comes from update path */
       ut_ad(n_fields == dict_index_get_n_fields(index) ||
             index->has_instant_cols_or_row_versions());
+      /* Leaf records of an index without instant columns are described by
+      rec_cache.layout. The null-bitmap width is fixed, so the only
+      per-field work is the stored length. */
+      if (index->rec_cache.layout != nullptr &&
+          n_fields == dict_index_get_n_fields(index) &&
+          !index->has_instant_cols_or_row_versions()) {
+        const uint16_t *layout = index->rec_cache.layout;
+        ulint extra_size =
+            REC_N_NEW_EXTRA_BYTES + UT_BITS_IN_BYTES(index->n_nullable);
+        ulint data_size = 0;
+
+        for (ulint i = 0; i < n_fields; i++) {
+          const dfield_t *field = &fields[i];
+          if (dfield_is_null(field)) {
+            continue;
+          }
+          const ulint len = dfield_get_len(field);
+          const uint16_t entry = layout[i];
+          const ulint fixed_len = entry & REC_LAYOUT_FIXED_LEN_MASK;
+
+          if (fixed_len != 0) {
+            data_size += len;
+          } else if (dfield_is_ext(field)) {
+            extra_size += 2;
+            data_size += len;
+          } else if (len < 128 || !(entry & REC_LAYOUT_BIG_COL)) {
+            extra_size++;
+            data_size += len;
+          } else {
+            extra_size += 2;
+            data_size += len;
+          }
+        }
+
+        if (UNIV_LIKELY_NULL(extra)) {
+          *extra = extra_size;
+        }
+#ifdef UNIV_DEBUG
+        ulint check_extra = 0;
+        const ulint check = rec_get_converted_size_comp_prefix_low(
+            index, fields, n_fields, nullptr, &check_extra, &status, false,
+            index->table->current_row_version);
+        ut_ad(check == extra_size + data_size);
+        ut_ad(check_extra == extra_size);
+#endif /* UNIV_DEBUG */
+        return (extra_size + data_size);
+      }
       size = 0;
       break;
     case REC_STATUS_NODE_PTR:
