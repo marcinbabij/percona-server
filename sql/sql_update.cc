@@ -444,19 +444,25 @@ static int update_integer_primary_key(
     return false;
   };
 
+  uint n_eq = 1;
   if (cond->type() == Item::COND_ITEM) {
     Item_cond *and_cond = down_cast<Item_cond *>(cond);
-    if (and_cond->functype() != Item_func::COND_AND_FUNC ||
-        and_cond->argument_list()->size() != n_parts)
-      return 0;
+    if (and_cond->functype() != Item_func::COND_AND_FUNC) return 0;
+    n_eq = and_cond->argument_list()->size();
+    if (n_eq == 0 || n_eq > n_parts) return 0;
     for (Item &arg : *and_cond->argument_list()) {
       if (!bind(&arg)) return 0;
     }
-  } else if (n_parts != 1 || !bind(cond)) {
+  } else if (!bind(cond)) {
     return 0;
   }
-  for (uint i = 0; i < n_parts; ++i)
-    if (bound[i] == nullptr) return 0;
+  /* A leading prefix of the primary key, or the whole key. No gaps. */
+  uint n_bound = 0;
+  for (; n_bound < n_parts && bound[n_bound] != nullptr; ++n_bound) {
+  }
+  for (uint i = n_bound; i < n_parts; ++i)
+    if (bound[i] != nullptr) return 0;
+  if (n_bound != n_eq) return 0;
 
   table->mark_columns_needed_for_update(thd, false);
   table->mark_columns_per_binlog_row_image(thd);
@@ -466,7 +472,7 @@ static int update_integer_primary_key(
   uchar key_buff[MAX_KEY_LENGTH];
   uchar *key_pos = key_buff;
   bool impossible = false;
-  for (uint i = 0; i < n_parts; ++i) {
+  for (uint i = 0; i < n_bound; ++i) {
     const KEY_PART_INFO *const part = &key->key_part[i];
     Item *const value = bound[i];
     const longlong v = value->val_int();
@@ -511,55 +517,67 @@ static int update_integer_primary_key(
       return -1;
     }
     index_open = true;
-    error = table->file->ha_index_read_map(table->record[0], key_buff,
-                                           make_prev_keypart_map(n_parts),
-                                           HA_READ_KEY_EXACT);
+    const bool full_key = n_bound == n_parts;
+    error = table->file->ha_index_read_map(
+        table->record[0], key_buff, make_prev_keypart_map(n_bound),
+        full_key ? HA_READ_KEY_EXACT : HA_READ_KEY_OR_NEXT);
   }
+
+  const uint prefix_len = static_cast<uint>(key_pos - key_buff);
+  const bool full_key = n_bound == n_parts;
+  uchar row_key[MAX_KEY_LENGTH];
 
   ha_rows found_rows = 0;
   ha_rows updated_rows = 0;
-  if (error == HA_ERR_KEY_NOT_FOUND || error == HA_ERR_END_OF_FILE) {
-    error = 0;
-  } else if (error != 0) {
-    table->file->print_error(error, MYF(0));
-    return -1;
-  } else if (table->file->was_semi_consistent_read()) {
-    /* The key was built from the WHERE equalities, so a current row
-    with that key satisfies the condition. */
-    table->file->unlock_row();
-  } else {
-    thd->inc_examined_row_count(1);
-    thd->check_for_truncated_fields = CHECK_FIELD_WARN;
-    thd->num_truncated_fields = 0L;
-    store_record(table, record[1]);
-    bool is_row_changed = false;
-    if (fill_record_n_invoke_before_triggers(
-            thd, update, query_block->fields, values, table, TRG_EVENT_UPDATE,
-            0, false, &is_row_changed))
-      return -1;
-    found_rows = 1;
-    if (is_row_changed) {
-      if (invoke_table_check_constraints(thd, table)) {
-        if (thd->is_error()) return -1;
-      } else if (use_sql_fk_checks_for_table(thd, table) &&
-                 (check_all_child_fk_ref(thd, table,
-                                         enum_fk_dml_type::FK_UPDATE) ||
-                  check_all_parent_fk_ref(thd, table,
-                                          enum_fk_dml_type::FK_UPDATE))) {
-        if (thd->is_error()) return -1;
-      } else {
-        error = table->file->ha_update_row(table->record[1], table->record[0]);
-        if (error == 0)
-          updated_rows = 1;
-        else if (error == HA_ERR_RECORD_IS_THE_SAME)
-          error = 0;
-        else {
-          table->file->print_error(error, MYF(0));
-          return -1;
+  thd->check_for_truncated_fields = CHECK_FIELD_WARN;
+  thd->num_truncated_fields = 0L;
+  while (error == 0) {
+    if (!full_key) {
+      key_copy(row_key, table->record[0], key, prefix_len);
+      if (memcmp(row_key, key_buff, prefix_len) != 0) break;
+    }
+    if (table->file->was_semi_consistent_read()) {
+      table->file->unlock_row();
+    } else {
+      thd->inc_examined_row_count(1);
+      store_record(table, record[1]);
+      bool is_row_changed = false;
+      if (fill_record_n_invoke_before_triggers(
+              thd, update, query_block->fields, values, table, TRG_EVENT_UPDATE,
+              0, false, &is_row_changed))
+        return -1;
+      found_rows++;
+      if (is_row_changed) {
+        if (invoke_table_check_constraints(thd, table)) {
+          if (thd->is_error()) return -1;
+        } else if (use_sql_fk_checks_for_table(thd, table) &&
+                   (check_all_child_fk_ref(thd, table,
+                                           enum_fk_dml_type::FK_UPDATE) ||
+                    check_all_parent_fk_ref(thd, table,
+                                            enum_fk_dml_type::FK_UPDATE))) {
+          if (thd->is_error()) return -1;
+        } else {
+          error =
+              table->file->ha_update_row(table->record[1], table->record[0]);
+          if (error == 0)
+            updated_rows++;
+          else if (error == HA_ERR_RECORD_IS_THE_SAME)
+            error = 0;
+          else {
+            table->file->print_error(error, MYF(0));
+            return -1;
+          }
         }
       }
+      thd->get_stmt_da()->inc_current_row_for_condition();
     }
-    thd->get_stmt_da()->inc_current_row_for_condition();
+    if (full_key) break;
+    error = table->file->ha_index_next(table->record[0]);
+  }
+  if (error == HA_ERR_KEY_NOT_FOUND || error == HA_ERR_END_OF_FILE) error = 0;
+  if (error != 0) {
+    table->file->print_error(error, MYF(0));
+    return -1;
   }
 
   close_index.reset();
