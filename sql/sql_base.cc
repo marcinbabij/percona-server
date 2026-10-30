@@ -3024,8 +3024,15 @@ bool open_table(THD *thd, Table_ref *table_list, Open_table_context *ot_ctx) {
             table->query_id != thd->query_id && /* skip tables already used */
             (thd->locked_tables_mode == LTM_LOCK_TABLES ||
              table->query_id == 0)) {
-          const int distance = ((int)table->reginfo.lock_type -
-                                (int)table_list->lock_descriptor().type);
+          thr_lock_type want = table_list->lock_descriptor().type;
+          if (thd->sp_keep_tables) {
+            if (want == TL_WRITE_DEFAULT)
+              want = thd->update_lock_default;
+            else if (want == TL_WRITE_CONCURRENT_DEFAULT)
+              want = thd->insert_lock_default;
+          }
+          const int distance =
+              (int)table->reginfo.lock_type - (int)want;
 
           /*
             Find a table that either has the exact lock type requested,
@@ -6209,8 +6216,18 @@ static bool reuse_kept_sp_tables(THD *thd, Table_ref **start, uint *counter) {
       for (uint i = 0; i < n; ++i)
         if (chosen[i] == table) taken = true;
       if (taken) continue;
-      const int distance = static_cast<int>(table->reginfo.lock_type) -
-                           static_cast<int>(tr->lock_descriptor().type);
+      /*
+        UPDATE arrives as TL_WRITE_DEFAULT, which is above the lock actually
+        taken (update_lock_default, usually TL_WRITE_ALLOW_WRITE). Compare
+        the resolved types or every later update misses this cache.
+      */
+      thr_lock_type want = tr->lock_descriptor().type;
+      if (want == TL_WRITE_DEFAULT)
+        want = thd->update_lock_default;
+      else if (want == TL_WRITE_CONCURRENT_DEFAULT)
+        want = thd->insert_lock_default;
+      const int distance =
+          static_cast<int>(table->reginfo.lock_type) - static_cast<int>(want);
       if (distance < 0) continue;
       if (distance < best_distance) {
         best = table;
