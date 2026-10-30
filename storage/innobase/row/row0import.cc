@@ -2031,6 +2031,9 @@ dberr_t row_import::adjust_instant_metadata_in_taregt_table(
     index->rec_cache.nullable_cols = 0;
     index->rec_cache.layout = nullptr;
     index->rec_cache.fixed_full_offsets = nullptr;
+    index->rec_cache.fixed_prefix_offsets = nullptr;
+    index->rec_cache.n_fixed_prefix = 0;
+    index->rec_cache.n_prefix_nullable = 0;
     index->rec_cache.n_int_key_fields = 0;
     index->log_field_lens = nullptr;
   }
@@ -2174,6 +2177,9 @@ dberr_t row_import::set_instant_info(THD *thd,
     index->rec_cache.nullable_cols = 0;
     index->rec_cache.layout = nullptr;
     index->rec_cache.fixed_full_offsets = nullptr;
+    index->rec_cache.fixed_prefix_offsets = nullptr;
+    index->rec_cache.n_fixed_prefix = 0;
+    index->rec_cache.n_prefix_nullable = 0;
     index->rec_cache.n_int_key_fields = 0;
     index->log_field_lens = nullptr;
   }

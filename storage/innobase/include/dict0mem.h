@@ -1019,6 +1019,15 @@ struct rec_cache_t {
   rec_offs_base()[0..n] is shared across records. A record with a set null
   bit has a different layout and must not use this array. */
   const ulint *fixed_full_offsets{nullptr};
+
+  /** Offsets of the leading fixed-length fields when a later field is
+  variable-length. nullptr when every field is fixed (see
+  fixed_full_offsets) or the first field is variable-length. Valid only
+  when none of those leading fields is NULL. n_fixed_prefix is the number
+  of those fields. n_prefix_nullable is how many of them can be NULL. */
+  const ulint *fixed_prefix_offsets{nullptr};
+  uint16_t n_fixed_prefix{0};
+  uint16_t n_prefix_nullable{0};
 };
 
 /** Maximum number of records we insert or select from intrinsic table

@@ -2546,6 +2546,10 @@ static void dict_index_build_rec_layout(dict_index_t *index) {
       all_fixed = false;
     }
   }
+  index->rec_cache.fixed_prefix_offsets = nullptr;
+  index->rec_cache.n_fixed_prefix = 0;
+  index->rec_cache.n_prefix_nullable = 0;
+
   if (all_fixed) {
     const auto offsets_len = n_fields + (1 + REC_OFFS_HEADER_SIZE);
     auto *const fixed = static_cast<ulint *>(
@@ -2554,6 +2558,29 @@ static void dict_index_build_rec_layout(dict_index_t *index) {
     rec_offs_set_n_fields(fixed, n_fields);
     rec_init_fixed_offsets(index, fixed);
     index->rec_cache.fixed_full_offsets = fixed;
+  } else if (n_fields > 0 && n_fields <= REC_MAX_N_FIELDS) {
+    /* Leading fixed-length fields still have constant ends when none of
+    them is NULL. The first variable-length field stops the prefix. */
+    size_t n_prefix = 0;
+    uint16_t n_prefix_nullable = 0;
+    while (n_prefix < n_fields &&
+           (layout[n_prefix] & REC_LAYOUT_FIXED_LEN_MASK) != 0) {
+      if (layout[n_prefix] & REC_LAYOUT_NULLABLE) {
+        ++n_prefix_nullable;
+      }
+      ++n_prefix;
+    }
+    if (n_prefix > 0 && n_prefix < n_fields) {
+      const auto offsets_len = n_prefix + (1 + REC_OFFS_HEADER_SIZE);
+      auto *const fixed = static_cast<ulint *>(
+          mem_heap_alloc(index->heap, sizeof(ulint) * offsets_len));
+      rec_offs_set_n_alloc(fixed, offsets_len);
+      rec_offs_set_n_fields(fixed, n_prefix);
+      rec_init_fixed_offsets(index, fixed);
+      index->rec_cache.fixed_prefix_offsets = fixed;
+      index->rec_cache.n_fixed_prefix = static_cast<uint16_t>(n_prefix);
+      index->rec_cache.n_prefix_nullable = n_prefix_nullable;
+    }
   }
 
   /* The leading integer fields for cmp_dtuple_rec_with_match_low(). */

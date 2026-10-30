@@ -1235,9 +1235,41 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
 #endif /* UNIV_DEBUG */
     }
 
+    /* Leading fixed-length fields, when none of them is NULL. A NULL later
+    in the record does not move these ends. */
+    ulint i_start = 0;
+    const ulint *const fixed_prefix = index->rec_cache.fixed_prefix_offsets;
+    const ulint n_prefix = index->rec_cache.n_fixed_prefix;
+    if (fixed_full == nullptr && fixed_prefix != nullptr && n_prefix > 0 &&
+        rec_offs_nulls_clear(nulls, index->rec_cache.n_prefix_nullable)) {
+      const ulint *const src = rec_offs_base(fixed_prefix);
+      const ulint take = n < n_prefix ? n : n_prefix;
+#ifndef UNIV_DEBUG
+      ulint *const dst = rec_offs_base(offsets);
+      for (ulint i = 0; i <= take; ++i) {
+        dst[i] = src[i];
+      }
+      if (n <= n_prefix) {
+        return;
+      }
+      offs = src[n_prefix];
+      i_start = n_prefix;
+      ulint skip = index->rec_cache.n_prefix_nullable;
+      while (skip >= 8) {
+        --layout_nulls;
+        skip -= 8;
+      }
+      null_mask = 1UL << skip;
+#else
+      if (layout_offsets.empty()) {
+        layout_offsets.assign(src, src + take + 1);
+      }
+#endif /* UNIV_DEBUG */
+    }
+
     if (n_null == 0) {
       /* No null bitmap. Skip the per-field nullable test. */
-      for (ulint i = 0; i < n; i++) {
+      for (ulint i = i_start; i < n; i++) {
         const uint16_t entry = layout[i];
         const ulint fixed_len = entry & REC_LAYOUT_FIXED_LEN_MASK;
         ulint len;
@@ -1266,7 +1298,7 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
         rec_offs_base(offsets)[i + 1] = len;
       }
     } else {
-      for (ulint i = 0; i < n; i++) {
+      for (ulint i = i_start; i < n; i++) {
         const uint16_t entry = layout[i];
         ulint len;
 
@@ -1318,7 +1350,7 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
 
 #ifdef UNIV_DEBUG
     if (!layout_offsets.empty()) {
-      ut_ad(layout_offsets.size() == n + 1);
+      ut_ad(layout_offsets.size() <= n + 1);
       ut_ad(std::equal(layout_offsets.begin(), layout_offsets.end(),
                        rec_offs_base(offsets)));
     }
