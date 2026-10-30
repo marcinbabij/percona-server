@@ -230,7 +230,9 @@ static bool int_value_fits_field(const Field *field, longlong value,
 }
 
 /**
-  DELETE of one InnoDB row by its full integer primary key.
+  DELETE of InnoDB rows by a leading integer primary-key prefix.
+  The whole key deletes one row. A shorter prefix deletes every row
+  under that prefix.
   @returns 1 if finished, -1 on error, 0 if this shape does not apply
 */
 static int delete_integer_primary_key(THD *thd, TABLE *table, Item *cond,
@@ -281,24 +283,29 @@ static int delete_integer_primary_key(THD *thd, TABLE *table, Item *cond,
     return false;
   };
 
+  uint n_eq = 1;
   if (cond->type() == Item::COND_ITEM) {
     Item_cond *and_cond = down_cast<Item_cond *>(cond);
-    if (and_cond->functype() != Item_func::COND_AND_FUNC ||
-        and_cond->argument_list()->size() != n_parts)
-      return 0;
+    if (and_cond->functype() != Item_func::COND_AND_FUNC) return 0;
+    n_eq = and_cond->argument_list()->size();
+    if (n_eq == 0 || n_eq > n_parts) return 0;
     for (Item &arg : *and_cond->argument_list()) {
       if (!bind(&arg)) return 0;
     }
-  } else if (n_parts != 1 || !bind(cond)) {
+  } else if (!bind(cond)) {
     return 0;
   }
-  for (uint i = 0; i < n_parts; ++i)
-    if (bound[i] == nullptr) return 0;
+  uint n_bound = 0;
+  for (; n_bound < n_parts && bound[n_bound] != nullptr; ++n_bound) {
+  }
+  for (uint i = n_bound; i < n_parts; ++i)
+    if (bound[i] != nullptr) return 0;
+  if (n_bound != n_eq) return 0;
 
   uchar key_buff[MAX_KEY_LENGTH];
   uchar *key_pos = key_buff;
   bool impossible = false;
-  for (uint i = 0; i < n_parts; ++i) {
+  for (uint i = 0; i < n_bound; ++i) {
     const KEY_PART_INFO *const part = &key->key_part[i];
     Item *const value = bound[i];
     const longlong v = value->val_int();
@@ -343,25 +350,37 @@ static int delete_integer_primary_key(THD *thd, TABLE *table, Item *cond,
       return -1;
     }
     index_open = true;
-    error = table->file->ha_index_read_map(table->record[0], key_buff,
-                                           make_prev_keypart_map(n_parts),
-                                           HA_READ_KEY_EXACT);
+    const bool full_key = n_bound == n_parts;
+    error = table->file->ha_index_read_map(
+        table->record[0], key_buff, make_prev_keypart_map(n_bound),
+        full_key ? HA_READ_KEY_EXACT : HA_READ_KEY_OR_NEXT);
   }
 
+  const uint prefix_len = static_cast<uint>(key_pos - key_buff);
+  const bool full_key = n_bound == n_parts;
+  uchar row_key[MAX_KEY_LENGTH];
   ha_rows deleted_rows = 0;
-  if (error == HA_ERR_KEY_NOT_FOUND || error == HA_ERR_END_OF_FILE) {
-    error = 0;
-  } else if (error != 0) {
+  while (error == 0) {
+    if (!full_key) {
+      key_copy(row_key, table->record[0], key, prefix_len);
+      if (memcmp(row_key, key_buff, prefix_len) != 0) break;
+    }
+    if (table->file->was_semi_consistent_read()) {
+      table->file->unlock_row();
+    } else {
+      thd->inc_examined_row_count(1);
+      if (DeleteCurrentRowAndProcessTriggers(thd, table, false, false,
+                                             &deleted_rows))
+        return -1;
+      thd->get_stmt_da()->inc_current_row_for_condition();
+    }
+    if (full_key) break;
+    error = table->file->ha_index_next(table->record[0]);
+  }
+  if (error == HA_ERR_KEY_NOT_FOUND || error == HA_ERR_END_OF_FILE) error = 0;
+  if (error != 0) {
     table->file->print_error(error, MYF(0));
     return -1;
-  } else if (table->file->was_semi_consistent_read()) {
-    table->file->unlock_row();
-  } else {
-    thd->inc_examined_row_count(1);
-    if (DeleteCurrentRowAndProcessTriggers(thd, table, false, false,
-                                           &deleted_rows))
-      return -1;
-    thd->get_stmt_da()->inc_current_row_for_condition();
   }
 
   close_index.reset();
