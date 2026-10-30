@@ -36,6 +36,7 @@
 
 #include "field_types.h"
 #include "lex_string.h"
+#include "my_byteorder.h"
 #include "mem_root_deque.h"  // mem_root_deque
 #include "my_alloc.h"
 #include "my_base.h"
@@ -367,6 +368,224 @@ static bool check_constant_expressions(const mem_root_deque<Item *> &values) {
   @returns false if success, true if error
 */
 
+static bool int_value_fits_field(const Field *field, longlong value,
+                                  bool value_unsigned) {
+  const uint bits = 8 * field->pack_length();
+  if (field->is_unsigned()) {
+    if (!value_unsigned && value < 0) return false;
+    return bits >= 64 || static_cast<ulonglong>(value) < (1ULL << bits);
+  }
+  if (value_unsigned) {
+    return static_cast<ulonglong>(value) <=
+           (bits >= 64 ? static_cast<ulonglong>(LLONG_MAX)
+                       : (1ULL << (bits - 1)) - 1);
+  }
+  if (bits >= 64) return true;
+  const longlong max = static_cast<longlong>((1ULL << (bits - 1)) - 1);
+  return value >= -max - 1 && value <= max;
+}
+
+/**
+  UPDATE of one InnoDB row by its full integer primary key.
+
+  The WHERE clause is only those equalities, the SET list does not change
+  the key, and there is no trigger, partition, view, IGNORE or binary log.
+  The row is read and updated directly. @c 0 means this shape does not apply.
+
+  @returns 1 if the statement finished, -1 on error, 0 if not applicable
+*/
+static int update_integer_primary_key(
+    THD *thd, TABLE *table, Query_block *query_block, COPY_INFO *update,
+    Item *cond, const mem_root_deque<Item *> &values, bool transactional_table) {
+  if (table->s->primary_key == MAX_KEY) return 0;
+  const uint keynr = table->s->primary_key;
+  const KEY *const key = &table->key_info[keynr];
+  const uint n_parts = key->user_defined_key_parts;
+  if (n_parts == 0 || n_parts > MAX_REF_PARTS) return 0;
+
+  Item *bound[MAX_REF_PARTS];
+  for (uint i = 0; i < n_parts; ++i) {
+    const KEY_PART_INFO *const part = &key->key_part[i];
+    const Field *const field = part->field;
+    switch (field->type()) {
+      case MYSQL_TYPE_TINY:
+      case MYSQL_TYPE_SHORT:
+      case MYSQL_TYPE_INT24:
+      case MYSQL_TYPE_LONG:
+      case MYSQL_TYPE_LONGLONG:
+        break;
+      default:
+        return 0;
+    }
+    if (field->is_nullable() || part->length != field->key_length() ||
+        bitmap_is_set(table->write_set, field->field_index()))
+      return 0;
+    bound[i] = nullptr;
+  }
+
+  auto bind = [&](Item *eq) {
+    if (eq->type() != Item::FUNC_ITEM) return false;
+    Item_func *func = down_cast<Item_func *>(eq);
+    if (func->functype() != Item_func::EQ_FUNC) return false;
+    Item **args = func->arguments();
+    for (int side = 0; side < 2; ++side) {
+      if (args[side]->type() != Item::FIELD_ITEM) continue;
+      Field *field = down_cast<Item_field *>(args[side])->field;
+      if (field == nullptr || field->table != table) return false;
+      for (uint i = 0; i < n_parts; ++i) {
+        if (key->key_part[i].field->field_index() != field->field_index())
+          continue;
+        if (bound[i] != nullptr) return false;
+        bound[i] = args[1 - side];
+        return true;
+      }
+      return false;
+    }
+    return false;
+  };
+
+  if (cond->type() == Item::COND_ITEM) {
+    Item_cond *and_cond = down_cast<Item_cond *>(cond);
+    if (and_cond->functype() != Item_func::COND_AND_FUNC ||
+        and_cond->argument_list()->size() != n_parts)
+      return 0;
+    for (Item &arg : *and_cond->argument_list()) {
+      if (!bind(&arg)) return 0;
+    }
+  } else if (n_parts != 1 || !bind(cond)) {
+    return 0;
+  }
+  for (uint i = 0; i < n_parts; ++i)
+    if (bound[i] == nullptr) return 0;
+
+  table->mark_columns_needed_for_update(thd, false);
+  table->mark_columns_per_binlog_row_image(thd);
+  if (!query_block->table_list.first->is_json_duality_view() &&
+      prepare_partial_update(nullptr, query_block->fields, values))
+    return -1;
+  if (table->setup_partial_update()) return -1;
+
+  uchar key_buff[MAX_KEY_LENGTH];
+  uchar *key_pos = key_buff;
+  bool impossible = false;
+  for (uint i = 0; i < n_parts; ++i) {
+    const KEY_PART_INFO *const part = &key->key_part[i];
+    Item *const value = bound[i];
+    const longlong v = value->val_int();
+    if (thd->is_error()) return -1;
+    if (value->null_value ||
+        !int_value_fits_field(part->field, v, value->unsigned_flag)) {
+      impossible = true;
+      break;
+    }
+    switch (part->length) {
+      case 1:
+        *key_pos = static_cast<uchar>(v);
+        break;
+      case 2:
+        int2store(key_pos, static_cast<uint16>(v));
+        break;
+      case 3:
+        int3store(key_pos, static_cast<uint32>(v));
+        break;
+      case 4:
+        int4store(key_pos, static_cast<uint32>(v));
+        break;
+      default:
+        int8store(key_pos, static_cast<ulonglong>(v));
+        break;
+    }
+    key_pos += part->store_length;
+  }
+
+  table->file->try_semi_consistent_read(true);
+  bool index_open = false;
+  auto close_index = create_scope_guard([&] {
+    if (index_open) table->file->ha_index_end();
+    table->file->try_semi_consistent_read(false);
+  });
+
+  int error = HA_ERR_KEY_NOT_FOUND;
+  if (!impossible) {
+    error = table->file->ha_index_init(keynr, false);
+    if (error != 0) {
+      table->file->print_error(error, MYF(0));
+      return -1;
+    }
+    index_open = true;
+    error = table->file->ha_index_read_map(table->record[0], key_buff,
+                                           make_prev_keypart_map(n_parts),
+                                           HA_READ_KEY_EXACT);
+  }
+
+  ha_rows found_rows = 0;
+  ha_rows updated_rows = 0;
+  if (error == HA_ERR_KEY_NOT_FOUND || error == HA_ERR_END_OF_FILE) {
+    error = 0;
+  } else if (error != 0) {
+    table->file->print_error(error, MYF(0));
+    return -1;
+  } else if (table->file->was_semi_consistent_read() || cond->val_int() == 0) {
+    if (thd->is_error()) return -1;
+    table->file->unlock_row();
+  } else {
+    thd->inc_examined_row_count(1);
+    thd->check_for_truncated_fields = CHECK_FIELD_WARN;
+    thd->num_truncated_fields = 0L;
+    store_record(table, record[1]);
+    bool is_row_changed = false;
+    if (fill_record_n_invoke_before_triggers(
+            thd, update, query_block->fields, values, table, TRG_EVENT_UPDATE,
+            0, false, &is_row_changed))
+      return -1;
+    found_rows = 1;
+    if (is_row_changed) {
+      if (invoke_table_check_constraints(thd, table)) {
+        if (thd->is_error()) return -1;
+      } else if (use_sql_fk_checks_for_table(thd, table) &&
+                 (check_all_child_fk_ref(thd, table,
+                                         enum_fk_dml_type::FK_UPDATE) ||
+                  check_all_parent_fk_ref(thd, table,
+                                          enum_fk_dml_type::FK_UPDATE))) {
+        if (thd->is_error()) return -1;
+      } else {
+        error = table->file->ha_update_row(table->record[1], table->record[0]);
+        if (error == 0)
+          updated_rows = 1;
+        else if (error == HA_ERR_RECORD_IS_THE_SAME)
+          error = 0;
+        else {
+          table->file->print_error(error, MYF(0));
+          return -1;
+        }
+      }
+    }
+    thd->get_stmt_da()->inc_current_row_for_condition();
+  }
+
+  close_index.reset();
+  if (!transactional_table && updated_rows > 0)
+    thd->get_transaction()->mark_modified_non_trans_table(
+        Transaction_ctx::STMT);
+
+  char buff[MYSQL_ERRMSG_SIZE];
+  snprintf(buff, sizeof(buff), ER_THD(thd, ER_UPDATE_INFO), (long)found_rows,
+           (long)updated_rows,
+           (long)thd->get_stmt_da()->current_statement_cond_count());
+  const ulonglong id = thd->arg_of_last_insert_id_function
+                           ? thd->first_successful_insert_id_in_prev_stmt
+                           : 0;
+  const ha_rows row_count =
+      thd->get_protocol()->has_client_capability(CLIENT_FOUND_ROWS)
+          ? found_rows
+          : updated_rows;
+  my_ok(thd, row_count, id, buff);
+  thd->updated_row_count += row_count;
+  thd->check_for_truncated_fields = CHECK_FIELD_IGNORE;
+  thd->current_found_rows = found_rows;
+  return 1;
+}
+
 bool Sql_cmd_update::update_single_table(THD *thd) {
   DBUG_TRACE;
 
@@ -492,6 +711,20 @@ bool Sql_cmd_update::update_single_table(THD *thd) {
     }
   } else if (keep_where) {
     (*conds)->update_used_tables();
+    /*
+      One InnoDB row located by its integer primary key. The binary log
+      keeps the general path: row events are produced from that scan.
+    */
+    if (!using_limit && table->part_info == nullptr && !lex->is_ignore() &&
+        !table_list->is_view() && !table_list->is_json_duality_view() &&
+        !mysql_bin_log.is_open() &&
+        table->file->ht->db_type == DB_TYPE_INNODB &&
+        !(table->triggers && table->triggers->has_update_triggers())) {
+      const int point = update_integer_primary_key(
+          thd, table, query_block, &update, *conds, *update_value_list,
+          transactional_table);
+      if (point != 0) return point < 0;
+    }
   }
 
   /*
