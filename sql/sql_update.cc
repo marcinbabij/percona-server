@@ -586,9 +586,15 @@ static int update_integer_primary_key(
         Transaction_ctx::STMT);
 
   char buff[MYSQL_ERRMSG_SIZE];
-  snprintf(buff, sizeof(buff), ER_THD(thd, ER_UPDATE_INFO), (long)found_rows,
-           (long)updated_rows,
-           (long)thd->get_stmt_da()->current_statement_cond_count());
+  const char *message = "";
+  /* A statement inside a procedure does not send this text to the client.
+  performance_schema message text for that statement stays empty. */
+  if (!thd->in_sub_stmt) {
+    snprintf(buff, sizeof(buff), ER_THD(thd, ER_UPDATE_INFO), (long)found_rows,
+             (long)updated_rows,
+             (long)thd->get_stmt_da()->current_statement_cond_count());
+    message = buff;
+  }
   const ulonglong id = thd->arg_of_last_insert_id_function
                            ? thd->first_successful_insert_id_in_prev_stmt
                            : 0;
@@ -596,7 +602,7 @@ static int update_integer_primary_key(
       thd->get_protocol()->has_client_capability(CLIENT_FOUND_ROWS)
           ? found_rows
           : updated_rows;
-  my_ok(thd, row_count, id, buff);
+  my_ok(thd, row_count, id, message);
   thd->updated_row_count += row_count;
   thd->check_for_truncated_fields = CHECK_FIELD_IGNORE;
   thd->current_found_rows = found_rows;
