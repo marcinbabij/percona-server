@@ -486,6 +486,70 @@ static void page_copy_rec_list_end_insert(rec_t *cur2, const rec_t *rec,
   }
 }
 
+/** Physical size of an ordinary compact leaf record, from the per-index field
+layout, without building the per-field offset array. The bytes are the same
+ones rec_offs_size() would report: the header in front of the origin plus the
+data after it. Node pointers, instant columns and row versions are left to
+rec_get_offsets().
+@param[in]   rec    physical record
+@param[in]   index  record descriptor with rec_cache.layout
+@param[out]  extra  bytes before the record origin
+@param[out]  data   bytes after the record origin
+@return true if extra and data were computed */
+static bool rec_comp_ordinary_physical_size(const rec_t *rec,
+                                            const dict_index_t *index,
+                                            ulint *extra, ulint *data) {
+  if (index->rec_cache.layout == nullptr ||
+      index->has_instant_cols_or_row_versions() ||
+      rec_get_status(rec) != REC_STATUS_ORDINARY) {
+    return false;
+  }
+
+  const uint16_t *const layout = index->rec_cache.layout;
+  const ulint n = dict_index_get_n_fields(index);
+  const byte *nulls = rec - (REC_N_NEW_EXTRA_BYTES + 1);
+  const byte *lens = nulls - UT_BITS_IN_BYTES(index->n_nullable);
+  ulint offs = 0;
+  ulint null_mask = 1;
+
+  for (ulint i = 0; i < n; i++) {
+    const uint16_t entry = layout[i];
+
+    if (entry & REC_LAYOUT_NULLABLE) {
+      if (UNIV_UNLIKELY(!(byte)null_mask)) {
+        nulls--;
+        null_mask = 1;
+      }
+
+      if (*nulls & null_mask) {
+        null_mask <<= 1;
+        continue;
+      }
+      null_mask <<= 1;
+    }
+
+    const ulint fixed_len = entry & REC_LAYOUT_FIXED_LEN_MASK;
+
+    if (fixed_len != 0) {
+      offs += fixed_len;
+    } else {
+      ulint len = *lens--;
+
+      if ((entry & REC_LAYOUT_BIG_COL) && (len & 0x80)) {
+        len <<= 8;
+        len |= *lens--;
+        offs += len & 0x3fff;
+      } else {
+        offs += len;
+      }
+    }
+  }
+
+  *extra = static_cast<ulint>(rec - (lens + 1));
+  *data = offs;
+  return true;
+}
+
 /** Appends the records from rec onward to an empty compact page that does not
 have a PAGE_LAST_INSERT, leaving the same bytes on the page as
 page_copy_rec_list_end_insert() after its infimum does when no redo is
@@ -515,18 +579,34 @@ static void page_copy_rec_list_end_append_comp(page_t *new_page,
   ulint n_recs = 0;
 
   for (; !page_rec_is_supremum(rec); rec = page_rec_get_next_const(rec)) {
-    offsets = rec_get_offsets(rec, index, offsets, ULINT_UNDEFINED,
-                              UT_LOCATION_HERE, &heap);
+    ulint extra;
+    ulint data;
+    /* The offset array is only the record's size here. An ordinary compact
+    leaf record gets that from its header. */
+    if (!rec_comp_ordinary_physical_size(rec, index, &extra, &data)) {
+      offsets = rec_get_offsets(rec, index, offsets, ULINT_UNDEFINED,
+                                UT_LOCATION_HERE, &heap);
+      extra = rec_offs_extra_size(offsets);
+      data = rec_offs_data_size(offsets);
+    }
+#ifdef UNIV_DEBUG
+    else {
+      offsets = rec_get_offsets(rec, index, offsets, ULINT_UNDEFINED,
+                                UT_LOCATION_HERE, &heap);
+      ut_ad(extra == rec_offs_extra_size(offsets));
+      ut_ad(data == rec_offs_data_size(offsets));
+    }
+#endif /* UNIV_DEBUG */
     ulint heap_no;
-    byte *buf = page_mem_alloc_heap(new_page, nullptr, rec_offs_size(offsets),
-                                    &heap_no);
+    byte *buf = page_mem_alloc_heap(new_page, nullptr, extra + data, &heap_no);
     if (UNIV_UNLIKELY(buf == nullptr)) {
       ib::fatal(UT_LOCATION_HERE, ER_IB_MSG_862)
           << "Rec offset " << page_offset(rec) << ", cur2 offset "
           << page_offset(prev_rec);
     }
 
-    rec_t *ins_rec = rec_copy(buf, rec, offsets);
+    memcpy(buf, rec - extra, extra + data);
+    rec_t *ins_rec = buf + extra;
     page_rec_set_next(ins_rec, supremum);
     page_rec_set_next(prev_rec, ins_rec);
     rec_set_n_owned_new(ins_rec, nullptr, 0);
