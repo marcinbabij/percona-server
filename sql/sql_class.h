@@ -1354,11 +1354,9 @@ class THD : public MDL_context_owner,
     size_t length;
     char name[64];
   };
-  User_var_cache_slot m_user_var_cache[24]{};
-  uint m_user_var_cache_hand{0};
+  User_var_cache_slot m_user_var_cache[32]{};
   void clear_user_var_cache() {
     for (auto &slot : m_user_var_cache) slot.entry = nullptr;
-    m_user_var_cache_hand = 0;
   }
   struct rand_struct rand;              // used for authentication
   struct System_variables variables;    // Changeable local variables

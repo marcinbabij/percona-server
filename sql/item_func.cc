@@ -44,6 +44,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -6330,20 +6331,24 @@ static user_var_entry *get_cached_variable(THD *thd, const Name_string &name,
   THD::User_var_cache_slot *dest = nullptr;
   const size_t length = name.length();
   if (length != 0 && length <= sizeof(THD::User_var_cache_slot::name)) {
-    for (const auto &slot : thd->m_user_var_cache) {
-      if (slot.entry != nullptr && slot.length == length &&
-          memcmp(slot.name, name.ptr(), length) == 0)
-        return slot.entry;
+    const auto hash =
+        std::hash<std::string_view>{}(std::string_view(name.ptr(), length));
+    const size_t slots = std::size(thd->m_user_var_cache);
+    THD::User_var_cache_slot &first = thd->m_user_var_cache[hash % slots];
+    THD::User_var_cache_slot &second =
+        thd->m_user_var_cache[(hash + 1) % slots];
+    for (const auto *slot : {&first, &second}) {
+      if (slot->entry != nullptr && slot->length == length &&
+          memcmp(slot->name, name.ptr(), length) == 0)
+        return slot->entry;
     }
-    dest = &thd->m_user_var_cache[thd->m_user_var_cache_hand %
-                                  std::size(thd->m_user_var_cache)];
+    dest = first.entry == nullptr || second.entry != nullptr ? &first : &second;
   }
 
   MUTEX_LOCK(lock, &thd->LOCK_thd_data);
   user_var_entry *entry = get_variable(thd, name, cs);
   if (dest != nullptr && entry != nullptr) {
     dest->entry = entry;
-    ++thd->m_user_var_cache_hand;
     dest->length = length;
     memcpy(dest->name, name.ptr(), length);
   }
