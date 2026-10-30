@@ -80,6 +80,7 @@
 #include "sql/sql_lex.h"
 #include "sql/sql_list.h"
 #include "sql/sql_opt_exec_shared.h"
+#include "my_byteorder.h"
 #include "sql/sql_optimizer.h"  // optimize_cond, substitute_gc
 #include "sql/sql_resolver.h"   // setup_order
 #include "sql/sql_select.h"
@@ -210,6 +211,168 @@ bool Sql_cmd_delete::check_privileges(THD *thd) {
   relies on the caller to close the thread tables. This is done in the
   end of dispatch_command().
 */
+
+static bool int_value_fits_field(const Field *field, longlong value,
+                                  bool value_unsigned) {
+  const uint bits = 8 * field->pack_length();
+  if (field->is_unsigned()) {
+    if (!value_unsigned && value < 0) return false;
+    return bits >= 64 || static_cast<ulonglong>(value) < (1ULL << bits);
+  }
+  if (value_unsigned) {
+    return static_cast<ulonglong>(value) <=
+           (bits >= 64 ? static_cast<ulonglong>(LLONG_MAX)
+                       : (1ULL << (bits - 1)) - 1);
+  }
+  if (bits >= 64) return true;
+  const longlong max = static_cast<longlong>((1ULL << (bits - 1)) - 1);
+  return value >= -max - 1 && value <= max;
+}
+
+/**
+  DELETE of one InnoDB row by its full integer primary key.
+  @returns 1 if finished, -1 on error, 0 if this shape does not apply
+*/
+static int delete_integer_primary_key(THD *thd, TABLE *table, Item *cond,
+                                      bool transactional_table) {
+  if (table->s->primary_key == MAX_KEY) return 0;
+  const uint keynr = table->s->primary_key;
+  const KEY *const key = &table->key_info[keynr];
+  const uint n_parts = key->user_defined_key_parts;
+  if (n_parts == 0 || n_parts > MAX_REF_PARTS) return 0;
+
+  Item *bound[MAX_REF_PARTS];
+  for (uint i = 0; i < n_parts; ++i) {
+    const Field *const field = key->key_part[i].field;
+    switch (field->type()) {
+      case MYSQL_TYPE_TINY:
+      case MYSQL_TYPE_SHORT:
+      case MYSQL_TYPE_INT24:
+      case MYSQL_TYPE_LONG:
+      case MYSQL_TYPE_LONGLONG:
+        break;
+      default:
+        return 0;
+    }
+    if (field->is_nullable() ||
+        key->key_part[i].length != field->key_length())
+      return 0;
+    bound[i] = nullptr;
+  }
+
+  auto bind = [&](Item *eq) {
+    if (eq->type() != Item::FUNC_ITEM) return false;
+    Item_func *func = down_cast<Item_func *>(eq);
+    if (func->functype() != Item_func::EQ_FUNC) return false;
+    Item **args = func->arguments();
+    for (int side = 0; side < 2; ++side) {
+      if (args[side]->type() != Item::FIELD_ITEM) continue;
+      Field *field = down_cast<Item_field *>(args[side])->field;
+      if (field == nullptr || field->table != table) return false;
+      for (uint i = 0; i < n_parts; ++i) {
+        if (key->key_part[i].field->field_index() != field->field_index())
+          continue;
+        if (bound[i] != nullptr) return false;
+        bound[i] = args[1 - side];
+        return true;
+      }
+      return false;
+    }
+    return false;
+  };
+
+  if (cond->type() == Item::COND_ITEM) {
+    Item_cond *and_cond = down_cast<Item_cond *>(cond);
+    if (and_cond->functype() != Item_func::COND_AND_FUNC ||
+        and_cond->argument_list()->size() != n_parts)
+      return 0;
+    for (Item &arg : *and_cond->argument_list()) {
+      if (!bind(&arg)) return 0;
+    }
+  } else if (n_parts != 1 || !bind(cond)) {
+    return 0;
+  }
+  for (uint i = 0; i < n_parts; ++i)
+    if (bound[i] == nullptr) return 0;
+
+  uchar key_buff[MAX_KEY_LENGTH];
+  uchar *key_pos = key_buff;
+  bool impossible = false;
+  for (uint i = 0; i < n_parts; ++i) {
+    const KEY_PART_INFO *const part = &key->key_part[i];
+    Item *const value = bound[i];
+    const longlong v = value->val_int();
+    if (thd->is_error()) return -1;
+    if (value->null_value ||
+        !int_value_fits_field(part->field, v, value->unsigned_flag)) {
+      impossible = true;
+      break;
+    }
+    switch (part->length) {
+      case 1:
+        *key_pos = static_cast<uchar>(v);
+        break;
+      case 2:
+        int2store(key_pos, static_cast<uint16>(v));
+        break;
+      case 3:
+        int3store(key_pos, static_cast<uint32>(v));
+        break;
+      case 4:
+        int4store(key_pos, static_cast<uint32>(v));
+        break;
+      default:
+        int8store(key_pos, static_cast<ulonglong>(v));
+        break;
+    }
+    key_pos += part->store_length;
+  }
+
+  table->file->try_semi_consistent_read(true);
+  bool index_open = false;
+  auto close_index = create_scope_guard([&] {
+    if (index_open) table->file->ha_index_end();
+    table->file->try_semi_consistent_read(false);
+  });
+
+  int error = HA_ERR_KEY_NOT_FOUND;
+  if (!impossible) {
+    error = table->file->ha_index_init(keynr, false);
+    if (error != 0) {
+      table->file->print_error(error, MYF(0));
+      return -1;
+    }
+    index_open = true;
+    error = table->file->ha_index_read_map(table->record[0], key_buff,
+                                           make_prev_keypart_map(n_parts),
+                                           HA_READ_KEY_EXACT);
+  }
+
+  ha_rows deleted_rows = 0;
+  if (error == HA_ERR_KEY_NOT_FOUND || error == HA_ERR_END_OF_FILE) {
+    error = 0;
+  } else if (error != 0) {
+    table->file->print_error(error, MYF(0));
+    return -1;
+  } else if (table->file->was_semi_consistent_read() || cond->val_int() == 0) {
+    if (thd->is_error()) return -1;
+    table->file->unlock_row();
+  } else {
+    thd->inc_examined_row_count(1);
+    if (DeleteCurrentRowAndProcessTriggers(thd, table, false, false,
+                                           &deleted_rows))
+      return -1;
+    thd->get_stmt_da()->inc_current_row_for_condition();
+  }
+
+  close_index.reset();
+  if (!transactional_table && deleted_rows > 0)
+    thd->get_transaction()->mark_modified_non_trans_table(
+        Transaction_ctx::STMT);
+  my_ok(thd, deleted_rows);
+  thd->updated_row_count += deleted_rows;
+  return 1;
+}
 
 bool Sql_cmd_delete::delete_from_single_table(THD *thd) {
   DBUG_TRACE;
@@ -414,6 +577,14 @@ bool Sql_cmd_delete::delete_from_single_table(THD *thd) {
     }
   } else if (keep_where) {
     (*conds)->update_used_tables();
+    if (!using_limit && table->part_info == nullptr && !lex->is_ignore() &&
+        !table_list->is_view() && !table_list->is_json_duality_view() &&
+        !mysql_bin_log.is_open() &&
+        table->file->ht->db_type == DB_TYPE_INNODB && !has_delete_triggers) {
+      const int point = delete_integer_primary_key(thd, table, *conds,
+                                                   transactional_table);
+      if (point != 0) return point < 0;
+    }
   }
 
   /* Prune a second time to be able to prune on subqueries in WHERE clause. */
