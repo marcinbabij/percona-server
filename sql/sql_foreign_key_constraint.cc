@@ -1851,6 +1851,7 @@ bool check_all_parent_fk_ref(THD *thd, const TABLE *table_c,
                              enum_fk_dml_type dml_type,
                              const TABLE_SHARE_FOREIGN_KEY_INFO *ignore_fk) {
   if (skip_foreign_key_checks(thd, table_c)) return false;
+  if (table_c->s->foreign_keys == 0) return false;
 
   DBUG_PRINT("fk", ("check_all_parent_fk_ref() on table: %s.%s",
                     table_c->s->db.str, table_c->s->table_name.str));
@@ -1936,6 +1937,7 @@ bool check_all_parent_fk_ref(THD *thd, const TABLE *table_c,
 bool check_all_child_fk_ref(THD *thd, const TABLE *table,
                             enum_fk_dml_type dml_type) {
   if (skip_foreign_key_checks(thd, table)) return false;
+  if (table->s->foreign_key_parents == 0) return false;
 
   if (!thd->in_sub_stmt) thd->reset_fk_cascade_chain_tables();
 
