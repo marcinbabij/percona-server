@@ -200,6 +200,37 @@ bool Sql_cmd_delete::check_privileges(THD *thd) {
 }
 
 /**
+  DELETE of one InnoDB row by its full integer primary key.
+  @returns 1 if finished, -1 on error, 0 if this shape does not apply
+*/
+static int delete_integer_primary_key(THD *thd, TABLE *table, Item *cond) {
+  Sp_point_key point{table};
+  if (!bind_sp_point_keys(cond, {&point, 1}) || !point.full()) return 0;
+
+  table->mark_columns_needed_for_delete(thd);
+  if (thd->is_error()) return -1;
+
+  uchar buffer[MAX_KEY_LENGTH];
+  uint length;
+  const int status = point.read(thd, buffer, &length);
+  auto close_index =
+      create_scope_guard([table] { table->file->ha_index_or_rnd_end(); });
+  if (status > 0) return -1;
+
+  ha_rows deleted_rows = 0;
+  if (status == 0) {
+    thd->inc_examined_row_count(1);
+    if (DeleteCurrentRowAndProcessTriggers(thd, table, false, false,
+                                           &deleted_rows))
+      return -1;
+    thd->get_stmt_da()->inc_current_row_for_condition();
+  }
+  my_ok(thd, deleted_rows);
+  thd->updated_row_count += deleted_rows;
+  return 1;
+}
+
+/**
   Delete a set of rows from a single table.
 
   @param thd    Thread handler
@@ -407,6 +438,10 @@ bool Sql_cmd_delete::delete_from_single_table(THD *thd) {
     }
   } else if (keep_where) {
     (*conds)->update_used_tables();
+    if (sp_can_modify_by_key(thd, table_list, using_limit, has_delete_triggers)) {
+      const int point = delete_integer_primary_key(thd, table, *conds);
+      if (point != 0) return point < 0;
+    }
   }
 
   /* Prune a second time to be able to prune on subqueries in WHERE clause. */

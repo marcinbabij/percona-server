@@ -68,6 +68,7 @@
 #include "sql/auth/auth_acls.h"
 #include "sql/auth/auth_common.h"  // *_ACL
 #include "sql/auth/sql_security_ctx.h"
+#include "sql/binlog.h"
 #include "sql/current_thd.h"
 #include "sql/debug_sync.h"  // DEBUG_SYNC
 #include "sql/enum_query_type.h"
@@ -1245,6 +1246,15 @@ bool sp_keep_int_equalities(THD *thd, Item *cond, const Table_ref *tr,
     if (!sp_int_equality(&term, &field, &value)) return false;
   }
   return true;
+}
+
+bool sp_can_modify_by_key(THD *thd, const Table_ref *tr, bool using_limit,
+                          bool has_triggers) {
+  return !using_limit && !has_triggers && !thd->lex->is_ignore() &&
+         !tr->is_view() && !tr->is_json_duality_view() &&
+         tr->index_hints == nullptr && tr->opt_hints_table == nullptr &&
+         !mysql_bin_log.is_open() && tr->table->part_info == nullptr &&
+         tr->table->file->ht->db_type == DB_TYPE_INNODB;
 }
 
 namespace {

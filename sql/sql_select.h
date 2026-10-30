@@ -99,6 +99,10 @@ bool bind_sp_point_keys(Item *where, std::span<Sp_point_key> keys);
 bool sp_keep_int_equalities(THD *thd, Item *cond, const Table_ref *table,
                             const ORDER *order);
 
+/// May an unhinted single-table UPDATE or DELETE use a direct primary-key read?
+bool sp_can_modify_by_key(THD *thd, const Table_ref *target, bool using_limit,
+                          bool has_triggers);
+
 class Sql_cmd_select : public Sql_cmd_dml {
  public:
   explicit Sql_cmd_select(Query_result *result_arg) : Sql_cmd_dml() {

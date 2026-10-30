@@ -1,0 +1,64 @@
+#
+# DELETE of a stored program by an integer primary key or key prefix
+# (-master.opt: --skip-log-bin, so the direct read is possible) uses
+# the key only where the optimizer hints allow it: safe-update mode
+# rejects the statement when they leave no index.
+#
+CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, v INT NOT NULL,
+PRIMARY KEY (a, b)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1, 0), (1, 2, 0), (2, 1, 0), (3, 1, 0), (3, 2, 0);
+CREATE PROCEDURE d_plain(x INT, y INT)
+DELETE FROM t WHERE a = x AND b = y|
+CREATE PROCEDURE d_no_index(x INT, y INT)
+DELETE /*+ NO_INDEX(t PRIMARY) */ FROM t WHERE a = x AND b = y|
+CREATE PROCEDURE d_no_index_prefix(x INT)
+DELETE /*+ NO_INDEX(t PRIMARY) */ FROM t WHERE a = x|
+CREATE PROCEDURE d_no_range(x INT)
+DELETE /*+ NO_RANGE_OPTIMIZATION(t PRIMARY) */ FROM t WHERE a = x|
+SET sql_safe_updates = 1;
+CALL d_no_index(1, 1);
+ERROR HY000: You are using safe update mode and you tried to update a table without a WHERE that uses a KEY column. 
+CALL d_no_index_prefix(1);
+ERROR HY000: You are using safe update mode and you tried to update a table without a WHERE that uses a KEY column. 
+CALL d_no_range(1);
+ERROR HY000: You are using safe update mode and you tried to update a table without a WHERE that uses a KEY column. 
+SELECT * FROM t ORDER BY a, b;
+a	b	v
+1	1	0
+1	2	0
+2	1	0
+3	1	0
+3	2	0
+CALL d_plain(1, 1);
+SELECT * FROM t ORDER BY a, b;
+a	b	v
+1	2	0
+2	1	0
+3	1	0
+3	2	0
+SET sql_safe_updates = DEFAULT;
+# Without safe updates the hinted statements read the rows by a scan.
+FLUSH STATUS;
+CALL d_no_index(1, 2);
+SHOW SESSION STATUS WHERE Variable_name IN
+('Handler_read_key', 'Handler_read_rnd_next', 'Handler_delete');
+Variable_name	Value
+Handler_delete	1
+Handler_read_key	1
+Handler_read_rnd_next	5
+FLUSH STATUS;
+CALL d_no_range(3);
+SHOW SESSION STATUS WHERE Variable_name IN
+('Handler_read_key', 'Handler_read_rnd_next', 'Handler_delete');
+Variable_name	Value
+Handler_delete	2
+Handler_read_key	1
+Handler_read_rnd_next	4
+SELECT * FROM t ORDER BY a, b;
+a	b	v
+2	1	0
+DROP PROCEDURE d_plain;
+DROP PROCEDURE d_no_index;
+DROP PROCEDURE d_no_index_prefix;
+DROP PROCEDURE d_no_range;
+DROP TABLE t;

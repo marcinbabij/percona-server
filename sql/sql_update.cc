@@ -580,12 +580,7 @@ bool Sql_cmd_update::update_single_table(THD *thd) {
       keeps the general path, which sets up the logged row image and writes
       the statement of statement-based logging.
     */
-    if (!using_limit && table->part_info == nullptr && !lex->is_ignore() &&
-        !table_list->is_view() && !table_list->is_json_duality_view() &&
-        table_list->index_hints == nullptr &&
-        table_list->opt_hints_table == nullptr && !mysql_bin_log.is_open() &&
-        table->file->ht->db_type == DB_TYPE_INNODB &&
-        !has_update_triggers) {
+    if (sp_can_modify_by_key(thd, table_list, using_limit, has_update_triggers)) {
       const int point = update_integer_primary_key(
           thd, table, query_block, &update, *conds, *update_value_list);
       if (point != 0) return point < 0;
