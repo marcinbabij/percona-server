@@ -605,6 +605,13 @@ void THD::enter_stage(const PSI_stage_info *new_stage,
     old_stage->m_name = proc_info();
   }
 
+  /* Same stage as now: SHOW PROCESSLIST already shows it, and starting
+  another performance-schema event only reads the timer. */
+  if (new_stage != nullptr && new_stage->m_key == m_current_stage_key &&
+      new_stage->m_name == proc_info()) {
+    return;
+  }
+
   if (new_stage != nullptr) {
     const char *msg = new_stage->m_name;
 
