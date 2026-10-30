@@ -1172,6 +1172,8 @@ bool is_int_field_type(enum_field_types type) {
 struct Sp_point_select {
   TABLE *table;
   Query_dumpvar *result;
+  /// How many leading primary key parts are bound.
+  uint n_bound;
   /// The value of each primary key part, in key part order.
   Item *values[MAX_REF_PARTS];
 };
@@ -1223,6 +1225,10 @@ bool match_int_column_equality(Item *cond, const TABLE *table, Field **field,
     SELECT column, ... INTO variable, ... FROM t
     WHERE pk_part_1 = value_1 AND ... AND pk_part_n = value_n
 
+  or, with LIMIT 1 and no ORDER BY, the same statement restricted by a
+  gap-free leading prefix of that key. Delivery reads the oldest new_order
+  row for a district that way.
+
   where t is a non-partitioned InnoDB table without virtual generated columns,
   every primary key part is a NOT NULL integer column compared with an integer
   stored program variable or literal, and the statement has no other clauses,
@@ -1248,8 +1254,17 @@ bool find_sp_point_select(THD *thd, LEX *lex, Sp_point_select *ps) {
   Query_expression *const unit = lex->unit;
   if (!unit->is_simple()) return false;
   Query_block *const qb = unit->first_query_block();
+  bool limit_one = false;
+  if (qb->has_limit()) {
+    Item *const limit = qb->select_limit;
+    if (qb->offset_limit != nullptr || limit == nullptr ||
+        !limit->const_item() || limit->val_int() != 1) {
+      return false;
+    }
+    limit_one = true;
+  }
   if (qb->leaf_table_count != 1 || qb->is_grouped() || qb->is_ordered() ||
-      qb->having_cond() != nullptr || qb->has_windows() || qb->has_limit() ||
+      qb->having_cond() != nullptr || qb->has_windows() ||
       qb->offset_limit != nullptr || qb->get_limit(thd) == 0 ||
       qb->first_inner_query_expression() != nullptr ||
       (qb->opt_hints_qb != nullptr && !qb->opt_hints_qb->is_empty()) ||
@@ -1295,17 +1310,20 @@ bool find_sp_point_select(THD *thd, LEX *lex, Sp_point_select *ps) {
     ps->values[i] = nullptr;
   }
 
-  /* The condition is a conjunction of one equality per primary key part. */
+  /* Full key, or a leading prefix when the statement asks for one row. */
   Item *const where = qb->where_cond();
   if (where == nullptr) return false;
   List<Item> *conds = nullptr;
+  uint n_eq = 1;
   if (where->type() == Item::COND_ITEM) {
     if (down_cast<Item_cond *>(where)->functype() != Item_func::COND_AND_FUNC) {
       return false;
     }
     conds = down_cast<Item_cond *>(where)->argument_list();
-    if (conds->size() != n_parts) return false;
-  } else if (n_parts != 1) {
+    n_eq = conds->size();
+    if (n_eq == 0 || n_eq > n_parts) return false;
+    if (!limit_one && n_eq != n_parts) return false;
+  } else if (n_parts != 1 && !limit_one) {
     return false;
   }
 
@@ -1330,7 +1348,16 @@ bool find_sp_point_select(THD *thd, LEX *lex, Sp_point_select *ps) {
     return false;
   }
 
+  uint n_bound = 0;
+  for (; n_bound < n_parts && ps->values[n_bound] != nullptr; ++n_bound) {
+  }
+  for (uint i = n_bound; i < n_parts; ++i)
+    if (ps->values[i] != nullptr) return false;
+  if (n_bound != n_eq) return false;
+  if (n_bound != n_parts && !limit_one) return false;
+
   ps->table = table;
+  ps->n_bound = n_bound;
   return true;
 }
 
@@ -1345,10 +1372,13 @@ bool find_sp_point_select(THD *thd, LEX *lex, Sp_point_select *ps) {
            (NULL, out of range, or no such key), -1 if thd has an error or
            the handler failed (already reported)
 */
-int sp_point_fetch(THD *thd, TABLE *table, Item *const *values) {
+int sp_point_fetch(THD *thd, TABLE *table, Item *const *values,
+                     uint n_bound = 0) {
   const uint keynr = table->s->primary_key;
   const KEY *const key = &table->key_info[keynr];
   const uint n_parts = key->user_defined_key_parts;
+  if (n_bound == 0) n_bound = n_parts;
+  if (n_bound > n_parts) return -1;
 
   /* Build the key as construct_lookup() would; a NULL or a value out of the
   range of its column matches no row. The image of a NOT NULL integer key part
@@ -1356,7 +1386,7 @@ int sp_point_fetch(THD *thd, TABLE *table, Item *const *values) {
   uchar key_buff[MAX_KEY_LENGTH];
   uchar *key_pos = key_buff;
   bool impossible = false;
-  for (uint i = 0; i < n_parts; ++i) {
+  for (uint i = 0; i < n_bound; ++i) {
     const KEY_PART_INFO *const part = &key->key_part[i];
     Item *const value = values[i];
     const longlong v = value->val_int();
@@ -1390,7 +1420,9 @@ int sp_point_fetch(THD *thd, TABLE *table, Item *const *values) {
   }
 
   if (impossible) return HA_ERR_KEY_NOT_FOUND;
-  assert(static_cast<uint>(key_pos - key_buff) == key->key_length);
+  const uint prefix_len = static_cast<uint>(key_pos - key_buff);
+  if (n_bound == n_parts)
+    assert(prefix_len == key->key_length);
 
   /* As join_read_const_table(): read only the index if it covers the
   selected columns and the read does not lock for writing. */
@@ -1401,9 +1433,16 @@ int sp_point_fetch(THD *thd, TABLE *table, Item *const *values) {
   if (keyread) table->set_keyread(true);
   int error = table->file->ha_index_init(keynr, false);
   if (error == 0) {
-    error = table->file->ha_index_read_map(table->record[0], key_buff,
-                                           make_prev_keypart_map(n_parts),
-                                           HA_READ_KEY_EXACT);
+    const bool full_key = n_bound == n_parts;
+    error = table->file->ha_index_read_map(
+        table->record[0], key_buff, make_prev_keypart_map(n_bound),
+        full_key ? HA_READ_KEY_EXACT : HA_READ_KEY_OR_NEXT);
+    if (error == 0 && !full_key) {
+      uchar row_key[MAX_KEY_LENGTH];
+      key_copy(row_key, table->record[0], key, prefix_len);
+      if (memcmp(row_key, key_buff, prefix_len) != 0)
+        error = HA_ERR_KEY_NOT_FOUND;
+    }
     const int end_error = table->file->ha_index_end();
     if (error == 0) error = end_error;
   }
@@ -1435,7 +1474,7 @@ bool execute_sp_point_select(THD *thd, LEX *lex, const Sp_point_select &ps) {
   THD_STAGE_INFO(thd, stage_executing);
   DEBUG_SYNC(thd, "before_join_exec");
 
-  const int error = sp_point_fetch(thd, table, ps.values);
+  const int error = sp_point_fetch(thd, table, ps.values, ps.n_bound);
   if (error < 0) return true;
   const bool found = error == 0;
 
