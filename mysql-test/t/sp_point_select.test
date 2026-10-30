@@ -96,6 +96,21 @@ CALL j(NULL, 1, 1);
 DROP PROCEDURE j;
 DROP TABLE w;
 
+DELIMITER |;
+CREATE PROCEDURE totals(IN prefix_id INT)
+BEGIN
+  SELECT SUM(d) INTO @total FROM t WHERE a = prefix_id;
+  SELECT COUNT(d) INTO @count FROM t WHERE a = prefix_id;
+END|
+DELIMITER ;|
+CALL totals(1);
+SELECT @total, @count;
+CALL totals(2);
+SELECT @total, @count;
+CALL totals(9);
+SELECT @total, @count;
+DROP PROCEDURE totals;
+
 DROP PROCEDURE p;
 DROP PROCEDURE q;
 DROP PROCEDURE qu;

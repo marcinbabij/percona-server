@@ -1283,7 +1283,7 @@ bool is_sp_point_query(THD *thd, LEX *lex) {
   if (!(thd->variables.option_bits & OPTION_BIG_SELECTS)) return false;
   const Query_block *qb = lex->unit->first_query_block();
   return qb->leaf_table_count >= 1 && qb->leaf_table_count <= 2 &&
-         !qb->is_grouped() && !qb->is_ordered() &&
+         qb->group_list.elements == 0 && !qb->is_ordered() &&
          qb->having_cond() == nullptr && !qb->has_windows() &&
          qb->offset_limit == nullptr && qb->get_limit(thd) != 0 &&
          (!qb->has_limit() ||
@@ -1316,6 +1316,58 @@ bool send_sp_point_result(THD *thd, LEX *lex, Query_dumpvar *result, bool found,
   return false;
 }
 
+/** Return the sole SUM or COUNT when it can consume raw rows of this table. */
+Item_sum *sp_prefix_aggregate(Query_block *qb, TABLE *table) {
+  if (qb->num_visible_fields() != 1) return nullptr;
+  Item *item = *qb->visible_fields().begin();
+  if (item->type() != Item::SUM_FUNC_ITEM) return nullptr;
+  auto *sum = down_cast<Item_sum *>(item);
+  if (sum->has_with_distinct() || sum->window() || sum->argument_count() != 1)
+    return nullptr;
+  Item *arg = sum->arguments()[0];
+  if (arg->type() != Item::FIELD_ITEM) return nullptr;
+  const Field *field = down_cast<Item_field *>(arg)->field;
+  if (field == nullptr || field->table != table) return nullptr;
+  if (sum->sum_func() == Item_sum::COUNT_FUNC) return sum;
+  if (sum->sum_func() == Item_sum::SUM_FUNC &&
+      (arg->result_type() == INT_RESULT ||
+       arg->result_type() == DECIMAL_RESULT ||
+       arg->result_type() == REAL_RESULT))
+    return sum;
+  return nullptr;
+}
+
+bool sp_aggregate_rows(THD *thd, const Sp_point_key &key, Item_sum *sum,
+                       ha_rows *examined) {
+  if (sum->set_aggregator(Aggregator::SIMPLE_AGGREGATOR) ||
+      sum->aggregator_setup(thd))
+    return true;
+  sum->aggregator_clear();
+
+  TABLE *table = key.table;
+  uchar buffer[MAX_KEY_LENGTH];
+  uint length;
+  int status = key.read(thd, buffer, &length);
+  auto close_index =
+      create_scope_guard([table] { table->file->ha_index_or_rnd_end(); });
+  while (status == 0) {
+    if (sum->aggregator_add()) return true;
+    ++*examined;
+    if (key.full()) break;
+    const int error =
+        table->file->ha_index_next_same(table->record[0], buffer, length);
+    if (error != 0) {
+      status = report_handler_error(table, error);
+    } else if (thd->killed) {
+      thd->send_kill_message();
+      return true;
+    }
+  }
+  if (status > 0) return true;
+  if (*examined == 0) sum->no_rows_in_result();
+  return false;
+}
+
 }  // namespace
 
 bool Sql_cmd_select::execute_inner(THD *thd) {
@@ -1337,6 +1389,16 @@ bool Sql_cmd_select::execute_inner(THD *thd) {
     return Sql_cmd_dml::execute_inner(thd);
   if (!bind_sp_point_keys(qb->where_cond(), used))
     return Sql_cmd_dml::execute_inner(thd);
+  if (qb->agg_func_used()) {
+    if (used.size() != 1 || qb->has_limit())
+      return Sql_cmd_dml::execute_inner(thd);
+    Item_sum *sum = sp_prefix_aggregate(qb, keys[0].table);
+    if (sum == nullptr) return Sql_cmd_dml::execute_inner(thd);
+    THD_STAGE_INFO(thd, stage_executing);
+    ha_rows examined = 0;
+    if (sp_aggregate_rows(thd, keys[0], sum, &examined)) return true;
+    return send_sp_point_result(thd, lex, result, true, examined);
+  }
   for (const Sp_point_key &key : used) {
     if (!key.full() && !qb->has_limit()) return Sql_cmd_dml::execute_inner(thd);
   }
