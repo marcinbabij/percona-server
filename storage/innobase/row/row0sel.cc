@@ -2852,9 +2852,28 @@ bool row_sel_store_mysql_rec(byte *mysql_rec, row_prebuilt_t *prebuilt,
           continue;
         }
 
-        row_sel_field_store_in_mysql_format(
-            mysql_rec + templ->mysql_col_offset, templ, rec_index, field_no,
-            rec + start, len, &prebuilt->blob_heap, ULINT_UNDEFINED);
+        if (templ->type == DATA_INT && (len == 4 || len == 8)) {
+          /* The common TPC-C column. Avoid the general store switch. */
+          byte *dest = mysql_rec + templ->mysql_col_offset;
+          const byte *data = rec + start;
+          if (len == 4) {
+            uint32_t v = mach_read_from_4(data);
+            if (!templ->is_unsigned) v ^= 0x80000000U;
+            dest[0] = static_cast<byte>(v);
+            dest[1] = static_cast<byte>(v >> 8);
+            dest[2] = static_cast<byte>(v >> 16);
+            dest[3] = static_cast<byte>(v >> 24);
+          } else {
+            uint64_t v = mach_read_from_8(data);
+            if (!templ->is_unsigned) v ^= uint64_t{1} << 63;
+            for (size_t b = 0; b < 8; b++)
+              dest[b] = static_cast<byte>(v >> (8 * b));
+          }
+        } else {
+          row_sel_field_store_in_mysql_format(
+              mysql_rec + templ->mysql_col_offset, templ, rec_index, field_no,
+              rec + start, len, &prebuilt->blob_heap, ULINT_UNDEFINED);
+        }
 
         if (templ->mysql_null_bit_mask) {
           /* It is a nullable column with a non-NULL value */
