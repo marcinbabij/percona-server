@@ -6130,6 +6130,22 @@ type_conversion_status Field_string::store(const char *from, size_t length,
                                            const CHARSET_INFO *cs) {
   ASSERT_COLUMN_MARKED_FOR_WRITE;
   char *pos = pointer_cast<char *>(ptr);
+
+  /* One byte per character and no charset change: copy and pad. */
+  if (cs == field_charset && field_charset->mbmaxlen == 1) {
+    const size_t copy_length = length < field_length ? length : field_length;
+    if (copy_length != 0) memcpy(pos, from, copy_length);
+    if (copy_length < field_length) {
+      field_charset->cset->fill(field_charset, pos + copy_length,
+                                field_length - copy_length,
+                                field_charset->pad_char);
+    }
+    if (length > field_length) {
+      return report_if_important_data(from + copy_length, from + length, false);
+    }
+    return TYPE_OK;
+  }
+
   size_t copy_length;
   const char *well_formed_error_pos;
   const char *cannot_convert_error_pos;
@@ -6568,6 +6584,22 @@ int Field_varstring::do_save_field_metadata(uchar *metadata_ptr) const {
 type_conversion_status Field_varstring::store(const char *from, size_t length,
                                               const CHARSET_INFO *cs) {
   ASSERT_COLUMN_MARKED_FOR_WRITE;
+
+  /* One byte per character and no charset change: copy and store the length. */
+  if (cs == field_charset && field_charset->mbmaxlen == 1) {
+    const size_t copy_length = length < field_length ? length : field_length;
+    char *const dest = pointer_cast<char *>(ptr) + length_bytes;
+    if (copy_length != 0) memcpy(dest, from, copy_length);
+    if (length_bytes == 1)
+      *ptr = static_cast<uchar>(copy_length);
+    else
+      int2store(ptr, static_cast<uint16>(copy_length));
+    if (length > field_length) {
+      return report_if_important_data(from + copy_length, from + length, true);
+    }
+    return TYPE_OK;
+  }
+
   size_t copy_length;
   const char *well_formed_error_pos;
   const char *cannot_convert_error_pos;
