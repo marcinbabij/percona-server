@@ -6141,7 +6141,8 @@ type_conversion_status Field_string::store(const char *from, size_t length,
                                 field_charset->pad_char);
     }
     if (length > field_length) {
-      return report_if_important_data(from + copy_length, from + length, false);
+      return check_string_copy_error(nullptr, nullptr, from + copy_length,
+                                     from + length, false, cs, field_charset);
     }
     return TYPE_OK;
   }
@@ -6595,7 +6596,8 @@ type_conversion_status Field_varstring::store(const char *from, size_t length,
     else
       int2store(ptr, static_cast<uint16>(copy_length));
     if (length > field_length) {
-      return report_if_important_data(from + copy_length, from + length, true);
+      return check_string_copy_error(nullptr, nullptr, from + copy_length,
+                                     from + length, true, cs, field_charset);
     }
     return TYPE_OK;
   }
