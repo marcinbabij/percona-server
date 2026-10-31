@@ -508,6 +508,13 @@ void page_cur_search_with_match(const buf_block_t *block,
     int_key[i] = len == 4 ? mach_read_from_4(data) : mach_read_from_8(data);
   }
 
+  /* Two leading 4-byte integers are one big-endian 8-byte value. */
+  const bool pair4 = int_search && n_cmp >= 2 &&
+                     int_offs[1] == int_offs[0] + 4 &&
+                     int_offs[2] == int_offs[0] + 8;
+  const uint64_t key_pair =
+      pair4 ? ((int_key[0] << 32) | static_cast<uint32_t>(int_key[1])) : 0;
+
   auto int_compare = [&](const rec_t *rec, ulint *matched_fields) {
     /* The leftmost node pointer is smaller than any search key. */
     if (*matched_fields == 0 &&
@@ -515,7 +522,25 @@ void page_cur_search_with_match(const buf_block_t *block,
       return 1;
     }
 
-    for (ulint i = *matched_fields; i < n_cmp; ++i) {
+    ulint i = *matched_fields;
+    if (pair4 && i == 0) {
+      const uint64_t rec_v = mach_read_from_8(rec + int_offs[0]);
+      if (rec_v != key_pair) {
+        const uint32_t rec_hi = static_cast<uint32_t>(rec_v >> 32);
+        const uint32_t key_hi = static_cast<uint32_t>(key_pair >> 32);
+        if (key_hi != rec_hi) {
+          *matched_fields = 0;
+          return key_hi < rec_hi ? -1 : 1;
+        }
+        *matched_fields = 1;
+        const uint32_t rec_lo = static_cast<uint32_t>(rec_v);
+        const uint32_t key_lo = static_cast<uint32_t>(key_pair);
+        return key_lo < rec_lo ? -1 : 1;
+      }
+      i = 2;
+    }
+
+    for (; i < n_cmp; ++i) {
       const byte *const field = rec + int_offs[i];
       const uint64_t value = int_offs[i + 1] - int_offs[i] == 4
                                  ? mach_read_from_4(field)
