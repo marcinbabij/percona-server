@@ -40,6 +40,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "row0sel.h"
 
+#include <optional>
 #include <sys/types.h>
 
 #include "btr0btr.h"
@@ -2700,7 +2701,9 @@ bool row_sel_store_mysql_rec(byte *mysql_rec, row_prebuilt_t *prebuilt,
                              const ulint *offsets, bool clust_templ_for_sec,
                              lob::undo_vers_t *lob_undo,
                              mem_heap_t *&blob_heap) {
-  std::vector<const dict_col_t *> template_col;
+  /* Only a secondary-index read that must fill clustered columns uses this.
+  The common clustered read must not construct the vector. */
+  std::optional<std::vector<const dict_col_t *>> template_col;
 
   DBUG_TRACE;
 
@@ -2718,19 +2721,20 @@ bool row_sel_store_mysql_rec(byte *mysql_rec, row_prebuilt_t *prebuilt,
   }
 
   if (clust_templ_for_sec) {
+    template_col.emplace();
     /* Store all clustered index column of secondary index record. */
     for (ulint i = 0; i < dict_index_get_n_fields(prebuilt_index); i++) {
       auto sec_field =
           dict_index_get_nth_field_pos(rec_index, prebuilt_index, i);
 
       if (sec_field == ULINT_UNDEFINED) {
-        template_col.push_back(nullptr);
+        template_col->push_back(nullptr);
         continue;
       }
 
       const auto field = rec_index->get_field(sec_field);
       const auto col = field->col;
-      template_col.push_back(col);
+      template_col->push_back(col);
     }
   }
 
@@ -2889,15 +2893,15 @@ bool row_sel_store_mysql_rec(byte *mysql_rec, row_prebuilt_t *prebuilt,
       const dict_field_t *field = rec_index->get_field(field_no);
       const dict_col_t *col = field->col;
 
-      it = std::find(template_col.begin(), template_col.end(), col);
+      it = std::find(template_col->begin(), template_col->end(), col);
 
-      if (it == template_col.end()) {
+      if (it == template_col->end()) {
         continue;
       }
 
       ut_ad(templ->rec_field_no == templ->clust_rec_field_no);
 
-      sec_field_no = it - template_col.begin();
+      sec_field_no = it - template_col->begin();
     }
 
     if (!row_sel_store_mysql_field(mysql_rec, prebuilt, rec, rec_index,
