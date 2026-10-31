@@ -3374,6 +3374,8 @@ lock_guid_t::lock_guid_t(const lock_t &lock)
     : m_trx_guid(*(lock.trx)),
       m_immutable_id(reinterpret_cast<uint64_t>(&lock)) {}
 
+static void lock_table_cache_clear(trx_t *trx, dict_table_t *table);
+
 /** Removes a table lock request from the queue and the trx list of locks;
  this is a low-level function which does NOT check if waiting requests
  can now be granted. */
@@ -3387,6 +3389,7 @@ static inline void lock_table_remove_low(
   /* We will modify trx->lock.trx_locks so we need trx->mutex */
   ut_ad(trx_mutex_own(trx));
   table = lock->tab_lock.table;
+  lock_table_cache_clear(trx, table);
   ut_ad(locksys::owns_table_shard(*table));
   const auto lock_mode = lock_get_mode(lock);
   /* Remove the table from the transaction's AUTOINC vector, if
@@ -3523,6 +3526,50 @@ static inline const lock_t *lock_table_other_has_incompatible(
   return (nullptr);
 }
 
+/** True when held covers a new request for the same table. LOCK_AUTO_INC is
+never cached: it is not implied by S or X. */
+static bool lock_table_mode_covers(lock_mode held, lock_mode need) {
+  switch (held) {
+    case LOCK_X:
+      return need == LOCK_IS || need == LOCK_IX || need == LOCK_S ||
+             need == LOCK_X;
+    case LOCK_S:
+      return need == LOCK_IS || need == LOCK_S;
+    case LOCK_IX:
+      return need == LOCK_IS || need == LOCK_IX;
+    case LOCK_IS:
+      return need == LOCK_IS;
+    default:
+      return false;
+  }
+}
+
+/** Owner thread only. True when this transaction already published a table
+lock on table that covers mode. */
+static bool lock_table_cached(const trx_t *trx, const dict_table_t *table,
+                              lock_mode mode) {
+  if (trx->lock.cached_table.load(std::memory_order_acquire) != table) {
+    return false;
+  }
+  const auto held = static_cast<lock_mode>(
+      trx->lock.cached_table_mode.load(std::memory_order_relaxed));
+  return lock_table_mode_covers(held, mode);
+}
+
+static void lock_table_cache_store(trx_t *trx, dict_table_t *table,
+                                   lock_mode mode) {
+  ut_ad(mode != LOCK_AUTO_INC);
+  trx->lock.cached_table_mode.store(static_cast<uint8_t>(mode),
+                                    std::memory_order_relaxed);
+  trx->lock.cached_table.store(table, std::memory_order_release);
+}
+
+static void lock_table_cache_clear(trx_t *trx, dict_table_t *table) {
+  dict_table_t *expected = table;
+  trx->lock.cached_table.compare_exchange_strong(
+      expected, nullptr, std::memory_order_release, std::memory_order_relaxed);
+}
+
 /** Locks the specified database table in the mode given. If the lock cannot
  be granted immediately, the query thread is put to wait.
  @return DB_SUCCESS, DB_LOCK_WAIT, or DB_DEADLOCK */
@@ -3573,7 +3620,7 @@ dberr_t lock_table(ulint flags, /*!< in: if BTR_NO_LOCKING_FLAG bit is set,
             crashes caused by ongoing operations...")
   */
 
-  if (lock_table_has(trx, table, mode)) {
+  if (lock_table_cached(trx, table, mode) || lock_table_has(trx, table, mode)) {
     /* In Debug mode we assert the same condition again, to help catch cases of
     race condition, if it is possible at all, for further analysis. */
     ut_ad(lock_table_has(trx, table, mode));
@@ -3610,6 +3657,9 @@ dberr_t lock_table(ulint flags, /*!< in: if BTR_NO_LOCKING_FLAG bit is set,
     ut_a(!flags || mode == LOCK_S || mode == LOCK_X);
 
     err = DB_SUCCESS;
+    if (mode != LOCK_AUTO_INC) {
+      lock_table_cache_store(trx, table, mode);
+    }
   }
 
   trx_mutex_exit(trx);

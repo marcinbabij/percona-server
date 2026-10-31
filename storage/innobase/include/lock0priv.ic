@@ -169,6 +169,16 @@ static inline bool lock_table_has(const trx_t *trx, const dict_table_t *table,
       // we know it can't be waiting because we are the thread *running* the trx
       ut_ad(!lock_get_wait(lock));
 
+      /* Publish under trx->mutex, before the lock can be removed. AUTO_INC
+      is not a stand-in for IS/IX/S/X. */
+      if (mode != LOCK_AUTO_INC) {
+        auto *wtrx = const_cast<trx_t *>(trx);
+        wtrx->lock.cached_table_mode.store(static_cast<uint8_t>(mode),
+                                           std::memory_order_relaxed);
+        wtrx->lock.cached_table.store(const_cast<dict_table_t *>(table),
+                                      std::memory_order_release);
+      }
+
       trx_mutex_exit(trx);
       return (true);
     }

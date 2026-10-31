@@ -558,6 +558,13 @@ struct trx_lock_t {
   transaction is waiting, which that function has already ruled out. */
   std::atomic<bool> autoinc_locks_empty{true};
 
+  /** Table for which this transaction last confirmed a table lock, and the
+  mode of that lock. The owner thread may read these without trx->mutex.
+  Cleared when that table lock is removed. A hit means lock_table() can
+  return without taking the mutex or the table shard latch. */
+  std::atomic<dict_table_t *> cached_table{nullptr};
+  std::atomic<uint8_t> cached_table_mode{0};
+
   /** Number of rec locks in this trx.
   It is modified with shared lock_sys latch.
   It is read with exclusive lock_sys latch. */
