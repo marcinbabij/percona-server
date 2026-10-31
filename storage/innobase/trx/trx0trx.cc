@@ -520,6 +520,7 @@ static trx_t *trx_create_low() {
 
   /* Remember to free the vector explicitly in trx_free(). */
   trx->lock.autoinc_locks = ib_vector_create(alloc, sizeof(void **), 4);
+  trx->lock.autoinc_locks_empty.store(true, std::memory_order_relaxed);
 
   /* Should have been either just initialized or .clear()ed by
   trx_free(). */

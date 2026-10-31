@@ -552,6 +552,12 @@ struct trx_lock_t {
   Protected by trx->mutex. */
   ib_vector_t *autoinc_locks;
 
+  /** True when autoinc_locks is empty. Set under trx->mutex with release
+  stores. lock_unlock_table_autoinc() loads it with acquire and skips the
+  mutex when it is true. A concurrent grant can only happen while this
+  transaction is waiting, which that function has already ruled out. */
+  std::atomic<bool> autoinc_locks_empty{true};
+
   /** Number of rec locks in this trx.
   It is modified with shared lock_sys latch.
   It is read with exclusive lock_sys latch. */

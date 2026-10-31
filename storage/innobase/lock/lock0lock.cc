@@ -1932,6 +1932,8 @@ static void lock_grant(lock_t *lock) {
       ut_ad(table->autoinc_trx == nullptr);
       table->autoinc_trx = lock->trx;
 
+      lock->trx->lock.autoinc_locks_empty.store(false,
+                                                std::memory_order_relaxed);
       ib_vector_push(lock->trx->lock.autoinc_locks, &lock);
     }
   }
@@ -3256,6 +3258,7 @@ static inline lock_t *lock_table_create(
     ut_ad(table->autoinc_trx == nullptr);
     table->autoinc_trx = trx;
 
+    trx->lock.autoinc_locks_empty.store(false, std::memory_order_relaxed);
     ib_vector_push(trx->lock.autoinc_locks, &lock);
 
   } else if (trx->lock.table_cached < trx->lock.table_pool.size()) {
@@ -3311,6 +3314,7 @@ static inline void lock_table_pop_autoinc_locks(
     ib_vector_pop(trx->lock.autoinc_locks);
 
     if (ib_vector_is_empty(trx->lock.autoinc_locks)) {
+      trx->lock.autoinc_locks_empty.store(true, std::memory_order_release);
       return;
     }
 
@@ -5761,6 +5765,13 @@ void lock_unlock_table_autoinc(trx_t *trx) /*!< in/out: transaction */
   ut_ad(trx_state_eq(trx, TRX_STATE_NOT_STARTED) ||
         trx_state_eq(trx, TRX_STATE_FORCED_ROLLBACK) ||
         !trx_state_eq(trx, TRX_STATE_COMMITTED_IN_MEMORY));
+
+  /* Empty is the common case (no AUTO_INC lock this statement). The flag is
+  published with release after the vector becomes empty, so an acquire load
+  of true does not need trx->mutex. */
+  if (trx->lock.autoinc_locks_empty.load(std::memory_order_acquire)) {
+    return;
+  }
 
   /* The trx->lock.autoinc_locks are protected by trx->mutex and in principle
   can be modified by other threads:
