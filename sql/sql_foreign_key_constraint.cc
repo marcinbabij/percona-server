@@ -589,7 +589,7 @@ static bool is_fk_cascade(TABLE *table, enum_fk_dml_type dml_type,
 */
 static void set_query_id(THD *thd, TABLE *table) {
   if (is_cascade_triggers_enabled(thd)) {
-    table->query_id = thd->query_id;
+    table->query_id = thd->get_query_id();
   }
 }
 

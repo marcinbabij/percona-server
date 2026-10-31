@@ -2129,7 +2129,7 @@ bool sp_head::execute(THD *thd, bool merge_da_on_success) {
     We have to save/restore this info when we are changing call level to
     be able properly do close_thread_tables() in instructions.
   */
-  old_query_id = thd->query_id;
+  old_query_id = thd->get_query_id();
   save_sql_mode = thd->variables.sql_mode;
   thd->variables.sql_mode = m_sql_mode;
   /**
@@ -2562,7 +2562,7 @@ bool sp_head::execute_external_routine(THD *thd) {
 
   // For each SQL statements, new unique query id is used. So save query id to
   // restore query id of a routine.
-  query_id_t old_query_id = thd->query_id;
+  query_id_t old_query_id = thd->get_query_id();
 
   // Use sql_mode used at routine creation time.
   sql_mode_t saved_sql_mode = thd->variables.sql_mode;

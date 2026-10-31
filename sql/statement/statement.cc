@@ -337,7 +337,7 @@ bool Regular_statement_handle::execute(Server_runnable *server_runnable) {
   m_thd->set_secondary_engine_optimization(
       Secondary_engine_optimization::PRIMARY_TENTATIVELY);
 
-  query_id_t old_query_id = m_thd->query_id;
+  query_id_t old_query_id = m_thd->get_query_id();
   bool error = false;
   {
     Diagnostics_area_handler_raii da_handler(
@@ -898,7 +898,7 @@ bool Prepared_statement_handle::run(Function exec_func,
   Item_change_list save_change_list;
   m_thd->change_list.move_elements_to(&save_change_list);
 
-  query_id_t old_query_id = m_thd->query_id;
+  query_id_t old_query_id = m_thd->get_query_id();
   bool error = false;
   {
     PFS_instrumentation_handle_raii pfs_instr_handle_raii(m_thd, &m_query,

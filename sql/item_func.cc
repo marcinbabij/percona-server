@@ -6516,7 +6516,7 @@ bool user_var_entry::store(const void *from, size_t length, Item_result type) {
   m_length = length;
   m_type = type;
 
-  set_used_query_id(current_thd->query_id);
+  set_used_query_id(current_thd->get_query_id());
 
   return false;
 }
@@ -7164,7 +7164,7 @@ static int get_var_with_binlog(THD *thd, enum_sql_command sql_command,
 
     *out_entry = var_entry;
     if (var_entry == nullptr) return 1;
-  } else if (var_entry->used_query_id() == thd->query_id ||
+  } else if (var_entry->used_query_id() == thd->get_query_id() ||
              mysql_bin_log.is_query_in_union(thd, var_entry->used_query_id())) {
     /*
        If this variable was already stored in user_var_events by this query
@@ -7215,7 +7215,7 @@ static int get_var_with_binlog(THD *thd, enum_sql_command sql_command,
       memcpy(user_var_event->value, var_entry->ptr(), var_entry->length());
   }
   // Mark that this variable has been used by this query
-  var_entry->set_used_query_id(thd->query_id);
+  var_entry->set_used_query_id(thd->get_query_id());
   if (thd->user_var_events.push_back(user_var_event)) return 1;
 
   return 0;
@@ -7574,7 +7574,7 @@ Audit_global_variable_get_event::Audit_global_variable_get_event(
 
   // Event is already audited for the same query.
   const bool event_is_audited =
-      m_item->cache_present != 0 && m_item->used_query_id == m_thd->query_id;
+      m_item->cache_present != 0 && m_item->used_query_id == m_thd->get_query_id();
 
   m_audit_event = (is_global_var && !event_is_audited);
 }
@@ -7595,7 +7595,7 @@ Audit_global_variable_get_event::~Audit_global_variable_get_event() {
       outStr = &str;
 
       assert(m_item->cache_present != 0 &&
-             m_item->used_query_id == m_thd->query_id);
+             m_item->used_query_id == m_thd->get_query_id());
 
       if (m_item->cache_present & GET_SYS_VAR_CACHE_STRING)
         outStr = &m_item->cached_strval;
@@ -7623,7 +7623,7 @@ longlong Item_func_get_system_var::get_sys_var_safe(THD *thd, sys_var *var) {
         *pointer_cast<const T *>(var->value_ptr(thd, var_scope, keycache_name));
   }
   cache_present |= GET_SYS_VAR_CACHE_LONG;
-  used_query_id = thd->query_id;
+  used_query_id = thd->get_query_id();
   cached_llval = null_value ? 0LL : static_cast<longlong>(value);
   cached_null_value = null_value;
   return cached_llval;
@@ -7635,7 +7635,7 @@ longlong Item_func_get_system_var::val_int() {
                                                       GET_SYS_VAR_CACHE_LONG);
   assert(fixed);
 
-  if (cache_present && thd->query_id == used_query_id) {
+  if (cache_present && thd->get_query_id() == used_query_id) {
     if (cache_present & GET_SYS_VAR_CACHE_LONG) {
       null_value = cached_null_value;
       return cached_llval;
@@ -7682,7 +7682,7 @@ longlong Item_func_get_system_var::val_int() {
       case SHOW_DOUBLE: {
         const double dval = val_real();
 
-        used_query_id = thd->query_id;
+        used_query_id = thd->get_query_id();
         cached_llval = (longlong)dval;
         cache_present |= GET_SYS_VAR_CACHE_LONG;
         return cached_llval;
@@ -7721,7 +7721,7 @@ String *Item_func_get_system_var::val_str(String *str) {
                                                       GET_SYS_VAR_CACHE_STRING);
   assert(fixed);
 
-  if (cache_present && thd->query_id == used_query_id) {
+  if (cache_present && thd->get_query_id() == used_query_id) {
     if (cache_present & GET_SYS_VAR_CACHE_STRING) {
       null_value = cached_null_value;
       return null_value ? nullptr : &cached_strval;
@@ -7802,7 +7802,7 @@ String *Item_func_get_system_var::val_str(String *str) {
   }
 
   cache_present |= GET_SYS_VAR_CACHE_STRING;
-  used_query_id = thd->query_id;
+  used_query_id = thd->get_query_id();
   cached_null_value = null_value;
   return str;
 }
@@ -7813,7 +7813,7 @@ double Item_func_get_system_var::val_real() {
                                                       GET_SYS_VAR_CACHE_DOUBLE);
   assert(fixed);
 
-  if (cache_present && thd->query_id == used_query_id) {
+  if (cache_present && thd->get_query_id() == used_query_id) {
     if (cache_present & GET_SYS_VAR_CACHE_DOUBLE) {
       null_value = cached_null_value;
       return cached_dval;
@@ -7843,7 +7843,7 @@ double Item_func_get_system_var::val_real() {
         cached_dval = *pointer_cast<const double *>(
             var->value_ptr(thd, var_scope, var_tracker.get_keycache_name()));
         mysql_mutex_unlock(&LOCK_global_system_variables);
-        used_query_id = thd->query_id;
+        used_query_id = thd->get_query_id();
         cached_null_value = null_value;
         if (null_value) cached_dval = 0;
         cache_present |= GET_SYS_VAR_CACHE_DOUBLE;
@@ -7867,7 +7867,7 @@ double Item_func_get_system_var::val_real() {
           cached_dval = 0;
         }
         mysql_mutex_unlock(&LOCK_global_system_variables);
-        used_query_id = thd->query_id;
+        used_query_id = thd->get_query_id();
         cached_null_value = null_value;
         cache_present |= GET_SYS_VAR_CACHE_DOUBLE;
         return cached_dval;
@@ -7883,7 +7883,7 @@ double Item_func_get_system_var::val_real() {
       case SHOW_MY_BOOL:
         cached_dval = (double)val_int();
         cache_present |= GET_SYS_VAR_CACHE_DOUBLE;
-        used_query_id = thd->query_id;
+        used_query_id = thd->get_query_id();
         cached_null_value = null_value;
         return cached_dval;
       default:

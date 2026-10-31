@@ -6021,7 +6021,7 @@ static ulonglong read_warning_count(THD *thd) {
 }
 
 static ulonglong read_statement_id(THD *thd) {
-  return (ulonglong)thd->query_id;
+  return (ulonglong)thd->get_query_id();
 }
 
 // this really belongs to the SHOW STATUS

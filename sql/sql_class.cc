@@ -938,7 +938,7 @@ void THD::store_cached_properties_slow(cached_properties prop_mask) {
   if (m_protocol == nullptr) return;
 
   const auto asked = static_cast<uint32_t>(prop_mask);
-  if (m_cached_properties_query_id == query_id &&
+  if (m_cached_properties_query_id == static_cast<uint64_t>(get_query_id()) &&
       (m_cached_properties_mask & asked) == asked)
     return;
 
@@ -957,9 +957,9 @@ void THD::store_cached_properties_slow(cached_properties prop_mask) {
       m_cached_rw_status.store(rw_status, std::memory_order_relaxed);
   }
 
-  if (m_cached_properties_query_id != query_id)
+  if (m_cached_properties_query_id != static_cast<uint64_t>(get_query_id()))
     m_cached_properties_mask = 0;
-  m_cached_properties_query_id = query_id;
+  m_cached_properties_query_id = static_cast<uint64_t>(get_query_id());
   m_cached_properties_mask |= asked;
 }
 
@@ -2417,7 +2417,7 @@ err_max:
    @return query id
 */
 extern "C" int64_t thd_get_query_id(const MYSQL_THD thd) {
-  return (thd->query_id);
+  return (thd->get_query_id());
 }
 
 Prepared_statement *Prepared_statement_map::find_by_name(
@@ -2611,7 +2611,7 @@ void THD::reset_sub_statement_state(Sub_statement_state *backup,
 
   if ((backup->option_bits & OPTION_BIN_LOG) &&
       is_update_query(lex->sql_command) && !is_current_stmt_binlog_format_row())
-    mysql_bin_log.start_union_events(this, this->query_id);
+    mysql_bin_log.start_union_events(this, this->get_query_id());
 
   /* Disable result sets */
   if (is_classic_protocol())

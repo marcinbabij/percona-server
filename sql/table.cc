@@ -505,7 +505,7 @@ void init_tmp_table_share(THD *thd, TABLE_SHARE *share, const char *key,
     table_map_id is also used for MERGE tables to suppress repeated
     compatibility checks.
   */
-  share->table_map_id = (ulonglong)thd->query_id;
+  share->table_map_id = (ulonglong)thd->get_query_id();
 
   share->m_flush_tickets.clear();
 }

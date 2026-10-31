@@ -1360,7 +1360,7 @@ err_with_reopen:
 
 static void mark_temp_tables_as_free_for_reuse(THD *thd) {
   for (TABLE *table = thd->temporary_tables; table; table = table->next) {
-    if ((table->query_id == thd->query_id) && !table->open_by_handler) {
+    if ((table->query_id == thd->get_query_id()) && !table->open_by_handler) {
       mark_tmp_table_for_reuse(table);
       table->cleanup_value_generator_items();
       table->cleanup_partial_update();
@@ -1424,7 +1424,7 @@ void mark_tmp_table_for_reuse(TABLE *table) {
 
   NOTE
     The reason we reset query_id is that it's not enough to just test
-    if table->query_id != thd->query_id to know if a table is in use.
+    if table->query_id != thd->get_query_id() to know if a table is in use.
 
     For example
     SELECT f1_that_uses_t1() FROM t1;
@@ -1436,7 +1436,7 @@ static void mark_used_tables_as_free_for_reuse(THD *thd, TABLE *table) {
   for (; table; table = table->next) {
     assert(table->pos_in_locked_tables == nullptr ||
            table->pos_in_locked_tables->table == table);
-    if (table->query_id == thd->query_id) {
+    if (table->query_id == thd->get_query_id()) {
       table->query_id = 0;
       table->file->ha_reset();
     }
@@ -1621,7 +1621,7 @@ void close_thread_tables(THD *thd) {
     DBUG_PRINT("tcache", ("table: '%s'  query_id: %lu",
                           table->s->table_name.str, (ulong)table->query_id));
     if (thd->locked_tables_mode <= LTM_LOCK_TABLES ||
-        table->query_id == thd->query_id) {
+        table->query_id == thd->get_query_id()) {
       assert(table->file);
       if (table->db_stat) table->file->ha_extra(HA_EXTRA_DETACH_CHILDREN);
       table->cleanup_value_generator_items();
@@ -2431,7 +2431,7 @@ void drop_temporary_table(THD *thd, Table_ref *table_list) {
 
   TABLE *table = table_list->table;
 
-  assert(!table->query_id || table->query_id == thd->query_id);
+  assert(!table->query_id || table->query_id == thd->get_query_id());
 
   THD_STAGE_INFO(thd, stage_dropping_table);
 
@@ -3021,7 +3021,7 @@ bool open_table(THD *thd, Table_ref *table_list, Open_table_context *ot_ctx) {
       if (table->s->table_cache_key.length == key_length &&
           !memcmp(table->s->table_cache_key.str, key, key_length)) {
         if (!my_strcasecmp(system_charset_info, table->alias, alias) &&
-            table->query_id != thd->query_id && /* skip tables already used */
+            table->query_id != thd->get_query_id() && /* skip tables already used */
             (thd->locked_tables_mode == LTM_LOCK_TABLES ||
              table->query_id == 0)) {
           thr_lock_type want = table_list->lock_descriptor().type;
@@ -3065,7 +3065,7 @@ bool open_table(THD *thd, Table_ref *table_list, Open_table_context *ot_ctx) {
     }
     if (best_table && !(thd->sp_keep_tables && best_distance < 0)) {
       table = best_table;
-      table->query_id = thd->query_id;
+      table->query_id = thd->get_query_id();
       DBUG_PRINT("info", ("Using locked table"));
       goto reset;
     }
@@ -6248,7 +6248,7 @@ static bool reuse_kept_sp_tables(THD *thd, Table_ref **start, uint *counter) {
     Table_ref *tr = refs[i];
     table->reset();
     table->set_created();
-    table->query_id = thd->query_id;
+    table->query_id = thd->get_query_id();
     tr->set_updatable();
     tr->set_insertable();
     tr->table = table;
@@ -7662,7 +7662,7 @@ bool lock_tables(THD *thd, Table_ref *tables, uint count, uint flags) {
       for (table = tables; table && table != first_not_own;
            table = table->next_global) {
         if (!table->is_placeholder()) {
-          table->table->query_id = thd->query_id;
+          table->table->query_id = thd->get_query_id();
           if (check_lock_and_start_stmt(thd, thd->lex, table)) {
             mysql_unlock_tables(thd, thd->lock);
             thd->lock = nullptr;
@@ -8151,7 +8151,7 @@ bool open_temporary_table(THD *thd, Table_ref *tl) {
     return true;
   }
 
-  table->query_id = thd->query_id;
+  table->query_id = thd->get_query_id();
   thd->thread_specific_used = true;
 
   if (table->s->has_secondary_engine()) {

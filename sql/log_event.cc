@@ -6845,12 +6845,12 @@ int User_var_log_event::do_apply_event(Relay_log_info const *rli) {
   query_id_t sav_query_id = 0; /* memorize orig id when deferred applying */
 
   if (rli->deferred_events_collecting) {
-    set_deferred(current_thd->query_id);
+    set_deferred(current_thd->get_query_id());
     int ret = rli->deferred_events->add(this);
     return ret;
   } else if (is_deferred()) {
-    sav_query_id = current_thd->query_id;
-    current_thd->query_id = query_id; /* recreating original time context */
+    sav_query_id = current_thd->get_query_id();
+    current_thd->set_query_id(query_id); /* recreating original time context */
   }
 
   if (!(charset = get_charset(charset_number, MYF(MY_WME)))) {
@@ -6945,7 +6945,7 @@ int User_var_log_event::do_apply_event(Relay_log_info const *rli) {
   if (!is_deferred())
     thd->mem_root->Clear();
   else
-    current_thd->query_id = sav_query_id; /* restore current query's context */
+    current_thd->set_query_id(sav_query_id); /* restore current query's context */
 
   return 0;
 }

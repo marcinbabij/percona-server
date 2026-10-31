@@ -124,7 +124,7 @@ static void mysql_ha_close_table(THD *thd, Table_ref *tables) {
     /* Must be a temporary table */
     TABLE *table = tables->table;
     table->file->ha_index_or_rnd_end();
-    table->query_id = thd->query_id;
+    table->query_id = thd->get_query_id();
     table->open_by_handler = false;
     mark_tmp_table_for_reuse(table);
   }
@@ -559,7 +559,7 @@ retry:
     */
     const Column_privilege_tracker column_privilege(thd, 0);
 
-    if (table->query_id != thd->query_id) cond->cleanup();  // File was reopened
+    if (table->query_id != thd->get_query_id()) cond->cleanup();  // File was reopened
     if ((!cond->fixed && cond->fix_fields(thd, &cond)) || cond->check_cols(1))
       goto err;
   }

@@ -515,7 +515,7 @@ char *thd_security_context(MYSQL_THD thd, char *buffer, size_t length,
 
   len = snprintf(header, sizeof(header),
                  "MySQL thread id %u, OS thread handle %lu, query id %lu",
-                 thd->thread_id(), (ulong)thd->real_id, (ulong)thd->query_id);
+                 thd->thread_id(), (ulong)thd->real_id, (ulong)thd->get_query_id());
   str.length(0);
   str.append(header, len);
 

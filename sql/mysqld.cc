@@ -11808,9 +11808,10 @@ struct my_option my_long_options[] = {
     {nullptr, 0, nullptr, nullptr, nullptr, nullptr, GET_NO_ARG, NO_ARG, 0, 0,
      0, nullptr, 0, nullptr}};
 
-static int show_queries(THD *thd, SHOW_VAR *var, char *) {
+static int show_queries(THD *thd, SHOW_VAR *var, char *buff) {
   var->type = SHOW_LONGLONG;
-  var->value = (char *)&thd->query_id;
+  var->value = buff;
+  *((longlong *)buff) = thd->get_query_id();
   return 0;
 }
 

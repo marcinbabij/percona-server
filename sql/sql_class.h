@@ -1269,7 +1269,9 @@ class THD : public MDL_context_owner,
     /* Hot path: the same statement asks again. Keep this in the header so
     the call does not enter the function that reads the protocol. */
     const auto asked = static_cast<uint32_t>(prop_mask);
-    if (m_protocol != nullptr && m_cached_properties_query_id == query_id &&
+    if (m_protocol != nullptr &&
+        m_cached_properties_query_id ==
+            static_cast<uint64_t>(get_query_id()) &&
         (m_cached_properties_mask & asked) == asked)
       return;
     store_cached_properties_slow(prop_mask);
@@ -2953,7 +2955,10 @@ class THD : public MDL_context_owner,
     from table are necessary for this select, to check if it's necessary to
     update auto-updatable fields (like auto_increment and timestamp).
   */
-  query_id_t query_id;
+  /* Cross-thread reads use get_query_id(). The field stays a plain integer
+  so same-thread code can name it, but every access that can race the writer
+  goes through atomic_ref. alignas makes that ref well-defined. */
+  alignas(query_id_t) query_id_t query_id;
 
   /* Statement id is thread-wide. This counter is used to generate ids */
   ulong statement_id_counter;
@@ -4819,13 +4824,22 @@ class THD : public MDL_context_owner,
   }
 
   /**
+    Current query id. Other threads may call this while the owner is in
+    set_query_id(). The load is atomic; the value is one integer.
+  */
+  query_id_t get_query_id() const {
+    return std::atomic_ref<query_id_t>(const_cast<query_id_t &>(query_id))
+        .load(std::memory_order_acquire);
+  }
+
+  /**
     Assign a new value to thd->query_id.
-    Protected with the LOCK_thd_data mutex.
+    One release store. Readers use get_query_id(). LOCK_thd_data is not
+    required: the published value is a single integer, not a structure.
   */
   void set_query_id(query_id_t new_query_id) {
-    mysql_mutex_lock(&LOCK_thd_data);
-    query_id = new_query_id;
-    mysql_mutex_unlock(&LOCK_thd_data);
+    std::atomic_ref<query_id_t>(query_id)
+        .store(new_query_id, std::memory_order_release);
     MYSQL_SET_STATEMENT_QUERY_ID(m_statement_psi, new_query_id);
   }
 

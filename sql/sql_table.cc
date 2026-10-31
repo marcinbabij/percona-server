@@ -2199,7 +2199,7 @@ static bool rm_table_sort_into_groups(THD *thd, Drop_tables_ctx *drop_ctx,
           The fact that this temporary table is used by an outer statement
           should be detected and reported as error earlier.
         */
-        assert(table->table->query_id == thd->query_id);
+        assert(table->table->query_id == thd->get_query_id());
 
         if (table->table->file->has_transactions()) {
           drop_ctx->tmp_trans_tables.push_back(table);

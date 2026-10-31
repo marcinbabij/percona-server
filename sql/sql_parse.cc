@@ -2476,14 +2476,14 @@ bool dispatch_command(THD *thd, const COM_DATA *com_data,
       if (!(uptime = (ulong)(thd->query_start_in_secs() - server_start_time)))
         queries_per_second1000 = 0;
       else
-        queries_per_second1000 = thd->query_id * 1000LL / uptime;
+        queries_per_second1000 = thd->get_query_id() * 1000LL / uptime;
 
       length = snprintf(buff, buff_len - 1,
                         "Uptime: %lu  Threads: %d  Questions: %lu  "
                         "Slow queries: %llu  Opens: %llu  Flush tables: %lu  "
                         "Open tables: %u  Queries per second avg: %u.%03u",
                         uptime, (int)thd_manager->get_thd_count(),
-                        (ulong)thd->query_id,
+                        (ulong)thd->get_query_id(),
                         current_global_status_var.long_query_count,
                         current_global_status_var.opened_tables,
                         refresh_version, table_cache_manager.cached_tables(),
