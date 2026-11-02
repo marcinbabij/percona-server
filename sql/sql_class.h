@@ -1277,6 +1277,15 @@ class THD : public MDL_context_owner,
     store_cached_properties_slow(prop_mask);
   }
 
+  /**
+    Stores the given properties even when this statement already stored them:
+    for a caller that has just changed the protocol state they reflect.
+  */
+  void refresh_cached_properties(cached_properties prop_mask) {
+    m_cached_properties_mask &= ~static_cast<uint32_t>(prop_mask);
+    store_cached_properties(prop_mask);
+  }
+
   /* Used to execute base64 coded binlog events in MySQL server */
   Relay_log_info *rli_fake;
   /* Slave applier execution context */
@@ -1606,6 +1615,7 @@ class THD : public MDL_context_owner,
   /** Bits of cached_properties already refreshed for that query_id. */
   uint32_t m_cached_properties_mask{0};
   void store_cached_properties_slow(cached_properties prop_mask);
+
   std::atomic<uint> m_cached_rw_status;
 
  public:
