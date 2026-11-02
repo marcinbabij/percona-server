@@ -1421,9 +1421,8 @@ int sp_point_fetch(THD *thd, TABLE *table, Item *const *values,
   }
 
   if (impossible) return HA_ERR_KEY_NOT_FOUND;
-  const uint prefix_len = static_cast<uint>(key_pos - key_buff);
-  if (n_bound == n_parts)
-    assert(prefix_len == key->key_length);
+  assert(n_bound != n_parts ||
+         static_cast<uint>(key_pos - key_buff) == key->key_length);
 
   /* As join_read_const_table(): read only the index if it covers the
   selected columns and the read does not lock for writing. */
@@ -1434,16 +1433,12 @@ int sp_point_fetch(THD *thd, TABLE *table, Item *const *values,
   if (keyread) table->set_keyread(true);
   int error = table->file->ha_index_init(keynr, false);
   if (error == 0) {
-    const bool full_key = n_bound == n_parts;
-    error = table->file->ha_index_read_map(
-        table->record[0], key_buff, make_prev_keypart_map(n_bound),
-        full_key ? HA_READ_KEY_EXACT : HA_READ_KEY_OR_NEXT);
-    if (error == 0 && !full_key) {
-      uchar row_key[MAX_KEY_LENGTH];
-      key_copy(row_key, table->record[0], key, prefix_len);
-      if (memcmp(row_key, key_buff, prefix_len) != 0)
-        error = HA_ERR_KEY_NOT_FOUND;
-    }
+    /* A bound prefix is read as ref access reads it: InnoDB matches the
+    prefix and, for a locking read, locks only the gap before a record that
+    does not match. */
+    error = table->file->ha_index_read_map(table->record[0], key_buff,
+                                           make_prev_keypart_map(n_bound),
+                                           HA_READ_KEY_EXACT);
     const int end_error = table->file->ha_index_end();
     if (error == 0) error = end_error;
   }
