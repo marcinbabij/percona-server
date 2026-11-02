@@ -502,11 +502,13 @@ static int update_integer_primary_key(
     key_pos += part->store_length;
   }
 
-  table->file->try_semi_consistent_read(true);
+  /* No semi-consistent read: every row of the key or prefix matches the
+  WHERE clause, so each row must be read with its lock. (A semi-consistent
+  row would have to be read again, as the general loop does; skipping it would
+  lose the update of a row locked by another transaction.) */
   bool index_open = false;
   auto close_index = create_scope_guard([&] {
     if (index_open) table->file->ha_index_end();
-    table->file->try_semi_consistent_read(false);
   });
 
   int error = HA_ERR_KEY_NOT_FOUND;
@@ -531,14 +533,14 @@ static int update_integer_primary_key(
   ha_rows updated_rows = 0;
   thd->check_for_truncated_fields = CHECK_FIELD_WARN;
   thd->num_truncated_fields = 0L;
+  auto reset_truncated_fields = create_scope_guard(
+      [thd] { thd->check_for_truncated_fields = CHECK_FIELD_IGNORE; });
   while (error == 0) {
     if (!full_key) {
       key_copy(row_key, table->record[0], key, prefix_len);
       if (memcmp(row_key, key_buff, prefix_len) != 0) break;
     }
-    if (table->file->was_semi_consistent_read()) {
-      table->file->unlock_row();
-    } else {
+    {
       thd->inc_examined_row_count(1);
       store_record(table, record[1]);
       bool is_row_changed = false;
