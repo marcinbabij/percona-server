@@ -586,15 +586,12 @@ static int update_integer_primary_key(
         Transaction_ctx::STMT);
 
   char buff[MYSQL_ERRMSG_SIZE];
-  const char *message = "";
-  /* A statement inside a procedure does not send this text to the client.
-  performance_schema message text for that statement stays empty. */
-  if (!thd->in_sub_stmt) {
-    snprintf(buff, sizeof(buff), ER_THD(thd, ER_UPDATE_INFO), (long)found_rows,
-             (long)updated_rows,
-             (long)thd->get_stmt_da()->current_statement_cond_count());
-    message = buff;
-  }
+  /* The text is also the MESSAGE_TEXT of the statement in performance_schema,
+  inside stored programs too. */
+  snprintf(buff, sizeof(buff), ER_THD(thd, ER_UPDATE_INFO), (long)found_rows,
+           (long)updated_rows,
+           (long)thd->get_stmt_da()->current_statement_cond_count());
+  const char *const message = buff;
   const ulonglong id = thd->arg_of_last_insert_id_function
                            ? thd->first_successful_insert_id_in_prev_stmt
                            : 0;
