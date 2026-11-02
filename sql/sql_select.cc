@@ -1850,22 +1850,21 @@ bool execute_sp_prefix_agg(THD *thd, LEX *lex, const Sp_prefix_agg &ag) {
       report_handler_error(table, error);
       return true;
     }
-    error = table->file->ha_index_read_map(
-        table->record[0], key_buff, make_prev_keypart_map(n_bound),
-        full_key ? HA_READ_KEY_EXACT : HA_READ_KEY_OR_NEXT);
-    uchar row_key[MAX_KEY_LENGTH];
+    /* Read as ref access reads: an exact match of the bound prefix, then the
+    next rows with the same prefix. InnoDB ends the scan itself and, for a
+    locking read, locks only the gap before the first record past it. */
+    error = table->file->ha_index_read_map(table->record[0], key_buff,
+                                           make_prev_keypart_map(n_bound),
+                                           HA_READ_KEY_EXACT);
     while (error == 0) {
-      if (!full_key) {
-        key_copy(row_key, table->record[0], key, prefix_len);
-        if (memcmp(row_key, key_buff, prefix_len) != 0) break;
-      }
       if (sum->aggregator_add()) {
         table->file->ha_index_end();
         return true;
       }
       ++scanned;
       if (full_key) break;
-      error = table->file->ha_index_next(table->record[0]);
+      error = table->file->ha_index_next_same(table->record[0], key_buff,
+                                              prefix_len);
     }
     const int end_error = table->file->ha_index_end();
     if (error != 0 && error != HA_ERR_KEY_NOT_FOUND &&
