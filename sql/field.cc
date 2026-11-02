@@ -6131,9 +6131,17 @@ type_conversion_status Field_string::store(const char *from, size_t length,
   ASSERT_COLUMN_MARKED_FOR_WRITE;
   char *pos = pointer_cast<char *>(ptr);
 
-  /* One byte per character and no charset change: copy and pad. */
-  if (cs == field_charset && field_charset->mbmaxlen == 1) {
-    const size_t copy_length = length < field_length ? length : field_length;
+  /* One byte per character and no charset change: copy and pad. A charset
+  may still reject some bytes (ascii rejects bytes above 0x7F); such a value
+  takes the general path, which reports it. */
+  const size_t fast_length = std::min<size_t>(length, field_length);
+  int fast_copy_error = 0;
+  if (cs == field_charset && field_charset->mbmaxlen == 1 &&
+      field_charset->cset->well_formed_len(field_charset, from,
+                                           from + fast_length, fast_length,
+                                           &fast_copy_error) == fast_length &&
+      fast_copy_error == 0) {
+    const size_t copy_length = fast_length;
     if (copy_length != 0) memcpy(pos, from, copy_length);
     if (copy_length < field_length) {
       field_charset->cset->fill(field_charset, pos + copy_length,
@@ -6586,9 +6594,17 @@ type_conversion_status Field_varstring::store(const char *from, size_t length,
                                               const CHARSET_INFO *cs) {
   ASSERT_COLUMN_MARKED_FOR_WRITE;
 
-  /* One byte per character and no charset change: copy and store the length. */
-  if (cs == field_charset && field_charset->mbmaxlen == 1) {
-    const size_t copy_length = length < field_length ? length : field_length;
+  /* One byte per character and no charset change: copy and store the length.
+  A charset may still reject some bytes (ascii rejects bytes above 0x7F);
+  such a value takes the general path, which reports it. */
+  const size_t fast_length = std::min<size_t>(length, field_length);
+  int fast_copy_error = 0;
+  if (cs == field_charset && field_charset->mbmaxlen == 1 &&
+      field_charset->cset->well_formed_len(field_charset, from,
+                                           from + fast_length, fast_length,
+                                           &fast_copy_error) == fast_length &&
+      fast_copy_error == 0) {
+    const size_t copy_length = fast_length;
     char *const dest = pointer_cast<char *>(ptr) + length_bytes;
     if (copy_length != 0) memcpy(dest, from, copy_length);
     if (length_bytes == 1)
