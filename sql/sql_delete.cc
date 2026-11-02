@@ -344,6 +344,12 @@ static int delete_integer_primary_key(THD *thd, TABLE *table, Item *cond,
     if (index_open) table->file->ha_index_end();
   });
 
+  /* The rows are read as ref access reads them: an exact match of the key or
+  of its bound prefix, then the next rows with the same prefix. At the end of
+  a prefix InnoDB then locks only the gap before the next record, not that
+  record. */
+  const uint prefix_len = static_cast<uint>(key_pos - key_buff);
+  const bool full_key = n_bound == n_parts;
   int error = HA_ERR_KEY_NOT_FOUND;
   if (!impossible) {
     error = table->file->ha_index_init(keynr, false);
@@ -352,28 +358,21 @@ static int delete_integer_primary_key(THD *thd, TABLE *table, Item *cond,
       return -1;
     }
     index_open = true;
-    const bool full_key = n_bound == n_parts;
-    error = table->file->ha_index_read_map(
-        table->record[0], key_buff, make_prev_keypart_map(n_bound),
-        full_key ? HA_READ_KEY_EXACT : HA_READ_KEY_OR_NEXT);
+    error = table->file->ha_index_read_map(table->record[0], key_buff,
+                                           make_prev_keypart_map(n_bound),
+                                           HA_READ_KEY_EXACT);
   }
 
-  const uint prefix_len = static_cast<uint>(key_pos - key_buff);
-  const bool full_key = n_bound == n_parts;
-  uchar row_key[MAX_KEY_LENGTH];
   ha_rows deleted_rows = 0;
   while (error == 0) {
-    if (!full_key) {
-      key_copy(row_key, table->record[0], key, prefix_len);
-      if (memcmp(row_key, key_buff, prefix_len) != 0) break;
-    }
     thd->inc_examined_row_count(1);
     if (DeleteCurrentRowAndProcessTriggers(thd, table, false, false,
                                            &deleted_rows))
       return -1;
     thd->get_stmt_da()->inc_current_row_for_condition();
     if (full_key) break;
-    error = table->file->ha_index_next(table->record[0]);
+    error =
+        table->file->ha_index_next_same(table->record[0], key_buff, prefix_len);
   }
   if (error == HA_ERR_KEY_NOT_FOUND || error == HA_ERR_END_OF_FILE) error = 0;
   if (error != 0) {
