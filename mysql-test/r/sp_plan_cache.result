@@ -1,0 +1,281 @@
+#
+# Statements of stored programs replay the optimizer decisions of an
+# earlier execution (row estimates, range analysis results, join
+# order and access methods) when the final plan uses no range access.
+# Results must be the same as with the full optimizer on every
+# execution (debug keyword sp_plan_cache_off).
+#
+CREATE TABLE c (w INT NOT NULL, d INT NOT NULL, id INT NOT NULL,
+last VARCHAR(16), first VARCHAR(16), bal INT,
+PRIMARY KEY (w, d, id), KEY k_last (w, d, last, first, id),
+KEY k_bal (bal)) ENGINE=InnoDB;
+CREATE TABLE o (w INT NOT NULL, d INT NOT NULL, id INT NOT NULL, cid INT,
+PRIMARY KEY (w, d, id), KEY k_c (w, d, cid, id))
+ENGINE=InnoDB;
+CREATE TABLE ol (w INT NOT NULL, d INT NOT NULL, oid INT NOT NULL,
+num INT NOT NULL, item INT, amount INT,
+PRIMARY KEY (w, d, oid, num)) ENGINE=InnoDB;
+CREATE TABLE s (w INT NOT NULL, item INT NOT NULL, qty INT,
+PRIMARY KEY (w, item)) ENGINE=InnoDB;
+CREATE TABLE res (id INT AUTO_INCREMENT PRIMARY KEY, run INT, phase INT,
+step INT, txt TEXT) ENGINE=InnoDB;
+CREATE TABLE trg_src (w INT, d INT, last VARCHAR(16)) ENGINE=InnoDB;
+INSERT INTO c
+WITH RECURSIVE n (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 179)
+SELECT 1 + i DIV 90, 1 + (i DIV 30) MOD 3, 1 + i MOD 30,
+CONCAT('L', i MOD 7), CONCAT('F', (i * 7) MOD 11),
+IF(i MOD 5 = 0, NULL, i MOD 13) FROM n;
+INSERT INTO o
+WITH RECURSIVE n (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 119)
+SELECT 1 + i DIV 60, 1 + (i DIV 20) MOD 3, 1 + i MOD 20, 1 + (i * 3) MOD 30
+FROM n;
+INSERT INTO ol
+WITH RECURSIVE n (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 599)
+SELECT 1 + i DIV 300, 1 + (i DIV 100) MOD 3, 1 + (i DIV 5) MOD 20,
+1 + i MOD 5, 1 + (i * 11) MOD 40, i MOD 17 FROM n;
+INSERT INTO s
+WITH RECURSIVE n (i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 79)
+SELECT 1 + i DIV 40, 1 + i MOD 40, i MOD 23 FROM n;
+ANALYZE TABLE c, o, ol, s;
+Table	Op	Msg_type	Msg_text
+test.c	analyze	status	OK
+test.o	analyze	status	OK
+test.ol	analyze	status	OK
+test.s	analyze	status	OK
+CREATE VIEW v AS SELECT w, d, id, last FROM c WHERE bal > 3;
+CREATE FUNCTION f(fw INT, fd INT, fl VARCHAR(16)) RETURNS INT READS SQL DATA
+BEGIN
+DECLARE n INT;
+SELECT COUNT(id) INTO n FROM c WHERE last = fl AND d = fd AND w = fw;
+RETURN n;
+END|
+CREATE TRIGGER trg AFTER INSERT ON trg_src FOR EACH ROW
+BEGIN
+INSERT INTO res (run, phase, step, txt)
+SELECT @run, @phase, 100, CONCAT(COUNT(*), ':', IFNULL(MIN(first), '-'))
+FROM c WHERE w = NEW.w AND d = NEW.d AND last = NEW.last;
+END|
+CREATE PROCEDURE one(run INT, phase INT, ww INT, dd INT, l VARCHAR(16),
+oid INT, lim INT, b INT, big BIGINT)
+BEGIN
+DECLARE done INT DEFAULT 0;
+DECLARE n INT DEFAULT -1;
+DECLARE fi VARCHAR(16);
+DECLARE acc TEXT DEFAULT '';
+DECLARE cur_name CURSOR FOR
+SELECT first FROM c WHERE last = l AND d = dd AND w = ww ORDER BY first;
+DECLARE cur_lim CURSOR FOR
+SELECT id FROM c WHERE w = ww AND d = dd ORDER BY bal DESC, id LIMIT lim;
+DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+# Count by a secondary index prefix
+SELECT COUNT(id) INTO n FROM c WHERE last = l AND d = dd AND w = ww;
+INSERT INTO res (run, phase, step, txt) VALUES (run, phase, 1, n);
+# Cursor with ORDER BY on the next index part
+SET done = 0, acc = '';
+OPEN cur_name;
+FETCH cur_name INTO fi;
+WHILE done = 0 DO
+SET acc = CONCAT(acc, fi, ',');
+FETCH cur_name INTO fi;
+END WHILE;
+CLOSE cur_name;
+INSERT INTO res (run, phase, step, txt) VALUES (run, phase, 2, acc);
+# Cursor with LIMIT from a variable
+SET done = 0, acc = '';
+OPEN cur_lim;
+FETCH cur_lim INTO n;
+WHILE done = 0 DO
+SET acc = CONCAT(acc, n, ',');
+FETCH cur_lim INTO n;
+END WHILE;
+CLOSE cur_lim;
+INSERT INTO res (run, phase, step, txt) VALUES (run, phase, 3, acc);
+# Merged derived table with ORDER BY and LIMIT
+SET n = NULL;
+SELECT id INTO n
+FROM (SELECT id FROM o WHERE d = dd AND w = ww AND cid = oid
+ORDER BY id DESC) AS sb LIMIT 1;
+INSERT INTO res (run, phase, step, txt) VALUES (run, phase, 4, n);
+# Join with a constant table that may have no row
+INSERT INTO res (run, phase, step, txt)
+SELECT run, phase, 5, CONCAT(COUNT(*), ':', IFNULL(GROUP_CONCAT(c.first ORDER BY c.id), '-'))
+FROM o JOIN c ON c.w = o.w AND c.d = o.d AND c.id = o.cid
+WHERE o.w = ww AND o.d = dd AND o.id = oid;
+# Join by a primary key prefix and a full primary key
+INSERT INTO res (run, phase, step, txt)
+SELECT run, phase, 6, CONCAT(COUNT(DISTINCT s.item), ':', IFNULL(SUM(s.qty), '-'))
+FROM ol JOIN s ON s.w = ol.w AND s.item = ol.item
+WHERE ol.w = ww AND ol.d = dd AND ol.oid = oid AND s.qty < 15;
+# The same with a range on the primary key (range access: not kept)
+INSERT INTO res (run, phase, step, txt)
+SELECT run, phase, 7, CONCAT(COUNT(DISTINCT s.item), ':', IFNULL(SUM(s.qty), '-'))
+FROM ol JOIN s ON s.w = ol.w AND s.item = ol.item
+WHERE ol.w = ww AND ol.d = dd AND ol.oid < oid AND ol.oid >= oid - 3
+AND s.qty < 15;
+# GROUP BY and DISTINCT
+INSERT INTO res (run, phase, step, txt)
+SELECT run, phase, 8, IFNULL(GROUP_CONCAT(g ORDER BY g), '-')
+FROM (SELECT CONCAT(last, '=', COUNT(*)) AS g FROM c
+WHERE w = ww AND d = dd GROUP BY last) AS t;
+INSERT INTO res (run, phase, step, txt)
+SELECT DISTINCT run, phase, 9, last FROM c
+WHERE w = ww AND d = dd AND first = CONCAT('F', oid MOD 11);
+# NULL values: ref_or_null and null-safe equality
+INSERT INTO res (run, phase, step, txt)
+SELECT run, phase, 10, COUNT(*) FROM c WHERE bal = b OR bal IS NULL;
+INSERT INTO res (run, phase, step, txt)
+SELECT run, phase, 11, COUNT(*) FROM c WHERE bal <=> b;
+# A value out of the range of the column
+INSERT INTO res (run, phase, step, txt)
+SELECT run, phase, 12, COUNT(*) FROM c WHERE w = big AND d = dd AND last = l;
+# Subquery (not kept) and view
+INSERT INTO res (run, phase, step, txt)
+SELECT run, phase, 13, COUNT(*) FROM c
+WHERE w = ww AND d = dd AND id IN (SELECT cid FROM o WHERE w = ww AND d = dd);
+INSERT INTO res (run, phase, step, txt)
+SELECT run, phase, 14, COUNT(*) FROM v WHERE w = ww AND d = dd AND last = l;
+# Stored function in a select list, trigger
+INSERT INTO res (run, phase, step, txt)
+SELECT run, phase, 15, SUM(f(w, d, last)) FROM c WHERE w = ww AND d = dd;
+INSERT INTO trg_src VALUES (ww, dd, l);
+END|
+CREATE PROCEDURE scenario(run INT, phase INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+SET @run = run, @phase = phase;
+WHILE i < 24 DO
+CALL one(run, phase, 1 + i MOD 2, 1 + i MOD 3,
+ELT(1 + i MOD 8, 'L1', 'L2', 'ZZ', NULL, 'l3', 'L4 ', 'L5', 'L6'),
+IF(i MOD 6 = 5, 999, 1 + (i * 7) MOD 20), 1 + i MOD 9,
+IF(i MOD 7 = 3, NULL, i MOD 13),
+IF(i MOD 5 = 4, 99999999999, 1 + i MOD 2));
+SET i = i + 1;
+END WHILE;
+END|
+# Results per phase (the same with and without the kept decisions)
+SELECT phase, COUNT(*), SUM(CRC32(CONCAT(step, '#', IFNULL(txt, 'NULL'))))
+FROM res WHERE run = 1 GROUP BY phase ORDER BY phase;
+phase	COUNT(*)	SUM(CRC32(CONCAT(step, '#', IFNULL(txt, 'NULL'))))
+1	421	859268976721
+2	421	859268976721
+3	421	859268976721
+4	421	859268976721
+5	421	848843493113
+6	421	859268976721
+7	421	911014380407
+SELECT a.phase, a.step, a.txt AS kept, b.txt AS full_optimizer
+FROM (SELECT *, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM res WHERE run = 1) AS a
+JOIN (SELECT *, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM res WHERE run = 2) AS b
+ON a.rn = b.rn
+WHERE NOT (a.phase <=> b.phase AND a.step <=> b.step AND a.txt <=> b.txt);
+phase	step	kept	full_optimizer
+SELECT run, COUNT(*) FROM res GROUP BY run ORDER BY run;
+run	COUNT(*)
+1	2947
+2	2947
+# Some results of the first phase
+SELECT step, txt FROM res WHERE run = 1 AND phase = 1 AND id <= 40 ORDER BY id;
+step	txt
+1	5
+2	F0,F1,F5,F6,F7,
+3	13,
+4	11
+5	1:F0
+6	4:25
+7	0:-
+8	L0=5,L1=5,L2=4,L3=4,L4=4,L5=4,L6=4
+9	L1
+9	L5
+10	47
+11	11
+12	5
+13	10
+14	2
+15	130
+100	5:F0
+1	5
+2	F0,F10,F4,F5,F9,
+3	10,23,
+4	NULL
+5	1:F8
+6	4:20
+7	10:65
+8	L0=4,L1=5,L2=5,L3=4,L4=4,L5=4,L6=4
+9	L1
+9	L4
+10	47
+11	11
+12	5
+13	10
+14	4
+15	130
+100	5:F0
+1	0
+2	
+3	5,18,4,
+4	NULL
+#
+# Which statements replay kept decisions (debug note), and every
+# 64th replay is followed by a full optimization.
+#
+CREATE PROCEDURE hits(ww INT, dd INT, l VARCHAR(16), oid INT)
+BEGIN
+DECLARE n INT DEFAULT 0;
+DECLARE fi VARCHAR(16);
+DECLARE cur_name CURSOR FOR
+SELECT first FROM c WHERE last = l AND d = dd AND w = ww ORDER BY first;
+SELECT COUNT(id) INTO n FROM c WHERE last = l AND d = dd AND w = ww;
+GET DIAGNOSTICS @count_by_name = NUMBER;
+OPEN cur_name;
+GET DIAGNOSTICS @cursor = NUMBER;
+CLOSE cur_name;
+SELECT COUNT(*) INTO n FROM ol JOIN s ON s.w = ol.w AND s.item = ol.item
+WHERE ol.w = ww AND ol.d = dd AND ol.oid = oid;
+GET DIAGNOSTICS @join = NUMBER;
+SELECT COUNT(*) INTO n FROM ol JOIN s ON s.w = ol.w AND s.item = ol.item
+WHERE ol.w = ww AND ol.d = dd AND ol.oid < oid AND ol.oid >= oid - 3;
+GET DIAGNOSTICS @range = NUMBER;
+SELECT COUNT(*) INTO n FROM c
+WHERE w = ww AND d = dd AND id IN (SELECT cid FROM o WHERE w = ww AND d = dd);
+GET DIAGNOSTICS @subquery = NUMBER;
+SET @replays = @replays + @count_by_name;
+END|
+SET debug = '+d,sp_plan_cache_note';
+SET @replays = 0;
+CALL hits(1, 1, 'L1', 5);
+SELECT @count_by_name, @cursor, @join, @range, @subquery;
+@count_by_name	@cursor	@join	@range	@subquery
+0	0	0	0	0
+CALL hits(2, 3, 'L2', 7);
+SELECT @count_by_name, @cursor, @join, @range, @subquery;
+@count_by_name	@cursor	@join	@range	@subquery
+1	1	1	0	0
+# 70 executions: the first and the 66th optimize fully
+SELECT @replays;
+@replays
+68
+# Disabled by the debug keyword
+SET debug = '+d,sp_plan_cache_off';
+CALL hits(1, 1, 'L1', 5);
+SELECT @count_by_name, @cursor, @join, @range, @subquery;
+@count_by_name	@cursor	@join	@range	@subquery
+0	0	0	0	0
+SET debug = '-d,sp_plan_cache_off';
+# Not used under the optimizer trace
+SET optimizer_trace = 'enabled=on';
+CALL hits(1, 1, 'L1', 5);
+SELECT @count_by_name, @cursor, @join;
+@count_by_name	@cursor	@join
+0	0	0
+SET optimizer_trace = 'enabled=off';
+CALL hits(1, 1, 'L1', 5);
+SELECT @count_by_name, @cursor, @join;
+@count_by_name	@cursor	@join
+1	1	1
+SET debug = '-d,sp_plan_cache_note';
+DROP PROCEDURE hits;
+DROP PROCEDURE scenario;
+DROP PROCEDURE one;
+DROP FUNCTION f;
+DROP VIEW v;
+DROP TABLE c, o, ol, s, res, trg_src;

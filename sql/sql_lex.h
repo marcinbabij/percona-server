@@ -120,6 +120,7 @@ class Query_result;
 class Query_result_interceptor;
 class Query_result_union;
 class Query_block;
+struct Sp_plan_cache;
 class Query_expression;
 class Select_lex_visitor;
 class Sql_cmd;
@@ -2266,6 +2267,13 @@ class Query_block : public Query_term {
 
   /// True when semi-join pull-out processing is complete
   bool sj_pullout_done{false};
+
+  /**
+    Optimizer decisions kept between executions of a statement of a stored
+    program, see JOIN::make_join_plan(). Allocated on the statement's
+    persistent MEM_ROOT, nullptr until the first eligible optimization.
+  */
+  Sp_plan_cache *sp_plan_cache{nullptr};
 
   /// Used by nested scalar_to_derived transformations
   bool m_was_implicitly_grouped{false};
