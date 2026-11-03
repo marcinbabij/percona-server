@@ -2944,10 +2944,11 @@ class THD : public MDL_context_owner,
     from table are necessary for this select, to check if it's necessary to
     update auto-updatable fields (like auto_increment and timestamp).
   */
-  /* Cross-thread reads use get_query_id(). The field stays a plain integer
-  so same-thread code can name it, but every access that can race the writer
-  goes through atomic_ref. alignas makes that ref well-defined. */
-  alignas(query_id_t) query_id_t query_id;
+  /* Written only by the owning thread, through set_query_id(). Other
+  threads read it (SHOW PROCESSLIST, performance_schema, KILL QUERY), so it
+  is atomic. Same-thread reads may use the implicit conversion: a sequentially
+  consistent load is a plain load on x86. */
+  std::atomic<query_id_t> query_id;
 
   /* Statement id is thread-wide. This counter is used to generate ids */
   ulong statement_id_counter;
@@ -4817,8 +4818,7 @@ class THD : public MDL_context_owner,
     set_query_id(). The load is atomic; the value is one integer.
   */
   query_id_t get_query_id() const {
-    return std::atomic_ref<query_id_t>(const_cast<query_id_t &>(query_id))
-        .load(std::memory_order_acquire);
+    return query_id.load(std::memory_order_acquire);
   }
 
   /**
@@ -4827,8 +4827,7 @@ class THD : public MDL_context_owner,
     required: the published value is a single integer, not a structure.
   */
   void set_query_id(query_id_t new_query_id) {
-    std::atomic_ref<query_id_t>(query_id)
-        .store(new_query_id, std::memory_order_release);
+    query_id.store(new_query_id, std::memory_order_release);
     MYSQL_SET_STATEMENT_QUERY_ID(m_statement_psi, new_query_id);
   }
 
