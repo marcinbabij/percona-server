@@ -1364,7 +1364,9 @@ void Protocol_classic::set_write_timeout(ulong write_timeout) {
 
 // NET interaction functions
 bool Protocol_classic::init_net(Vio *vio) {
-  return my_net_init(&m_thd->net, vio);
+  const bool error = my_net_init(&m_thd->net, vio);
+  m_thd->refresh_cached_properties(THD::cached_properties::ALL);
+  return error;
 }
 
 void Protocol_classic::claim_memory_ownership(bool claim) {
@@ -1375,6 +1377,7 @@ void Protocol_classic::end_net() {
   assert(m_thd->net.buff);
   net_end(&m_thd->net);
   m_thd->net.vio = nullptr;
+  m_thd->refresh_cached_properties(THD::cached_properties::ALL);
 }
 
 bool Protocol_classic::write(const uchar *ptr, size_t len) {
@@ -1385,7 +1388,7 @@ uchar Protocol_classic::get_error() { return m_thd->net.error; }
 
 void Protocol_classic::wipe_net() {
   memset(&m_thd->net, 0, sizeof(m_thd->net));
-  m_thd->refresh_cached_properties(THD::cached_properties::RW_STATUS);
+  m_thd->refresh_cached_properties(THD::cached_properties::ALL);
 }
 
 void Protocol_classic::set_max_packet_size(ulong max_packet_size) {
@@ -1398,7 +1401,10 @@ Vio *Protocol_classic::get_vio() { return m_thd->net.vio; }
 
 const Vio *Protocol_classic::get_vio() const { return m_thd->net.vio; }
 
-void Protocol_classic::set_vio(Vio *vio) { m_thd->net.vio = vio; }
+void Protocol_classic::set_vio(Vio *vio) {
+  m_thd->net.vio = vio;
+  m_thd->refresh_cached_properties(THD::cached_properties::ALL);
+}
 
 void Protocol_classic::set_output_pkt_nr(uint pkt_nr) {
   m_thd->net.pkt_nr = pkt_nr;

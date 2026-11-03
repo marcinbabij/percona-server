@@ -1505,7 +1505,6 @@ void THD::release_resources() {
   if (is_classic_protocol() && get_protocol_classic()->get_vio()) {
     vio_delete(get_protocol_classic()->get_vio());
     get_protocol_classic()->end_net();
-    store_cached_properties();
   }
 
   /* modification plan for UPDATE/DELETE should be freed. */
@@ -3653,14 +3652,14 @@ void THD::push_protocol(Protocol *protocol) {
   assert(protocol != nullptr);
   m_protocol->push_protocol(protocol);
   m_protocol = protocol;
-  store_cached_properties();
+  refresh_cached_properties(cached_properties::ALL);
 }
 
 void THD::pop_protocol() {
   assert(m_protocol != nullptr);
   m_protocol = m_protocol->pop_protocol();
   assert(m_protocol != nullptr);
-  store_cached_properties();
+  refresh_cached_properties(cached_properties::ALL);
 }
 
 void THD::set_time() {

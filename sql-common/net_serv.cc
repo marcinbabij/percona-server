@@ -94,9 +94,11 @@ extern void thd_increment_bytes_received(size_t length);
 
 /* Refresh cached values in the THD for the server. */
 static void server_store_cached_values(const NET *net) {
-  // Refresh only if this net is the net of the current_thd
+  // Refresh only if this net is the net of the current_thd. Called right
+  // after reading_or_writing changed: store_cached_properties() would skip a
+  // property already cached for this query id.
   if (current_thd != nullptr && current_thd->get_net() == net)
-    current_thd->store_cached_properties(THD::cached_properties::RW_STATUS);
+    current_thd->refresh_cached_properties(THD::cached_properties::RW_STATUS);
 }
 #endif
 
