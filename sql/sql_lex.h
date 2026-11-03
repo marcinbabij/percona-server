@@ -121,6 +121,7 @@ class Query_result_interceptor;
 class Query_result_union;
 class Query_block;
 struct Unique_point_plan;
+struct Sp_plan_cache;
 class Query_expression;
 class Select_lex_visitor;
 class Sql_cmd;
@@ -2267,6 +2268,13 @@ class Query_block : public Query_term {
 
   /// True when semi-join pull-out processing is complete
   bool sj_pullout_done{false};
+
+  /**
+    Optimizer decisions kept between executions of a statement of a stored
+    program, see JOIN::make_join_plan(). Allocated on the statement's
+    persistent MEM_ROOT, nullptr until the first eligible optimization.
+  */
+  Sp_plan_cache *sp_plan_cache{nullptr};
 
   /// Last eligible single-table UPDATE or DELETE range on this block's arena.
   Unique_point_plan *sp_unique_point_plan{nullptr};

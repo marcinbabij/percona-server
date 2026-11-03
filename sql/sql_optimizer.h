@@ -412,6 +412,17 @@ class JOIN {
   /// If JOIN has lateral derived tables (is set at start of planning)
   bool has_lateral{false};
 
+  /// How make_join_plan() uses Query_block::sp_plan_cache
+  enum class Sp_plan_mode {
+    /// Not at all: no stored program statement, or not eligible
+    NONE,
+    /// Full optimization, its decisions are saved in the cache
+    SAVE,
+    /// The saved decisions replace range analysis and join order search
+    REPLAY
+  };
+  Sp_plan_mode sp_plan_mode{Sp_plan_mode::NONE};
+
   /// Used and updated by JOIN::make_join_plan() and optimize_keyuse()
   Key_use_array keyuse_array;
 
@@ -926,6 +937,12 @@ class JOIN {
   bool extract_func_dependent_tables();
   void update_sargable_from_const(SARGABLE_PARAM *sargables);
   bool estimate_rowcount();
+  Sp_plan_mode sp_plan_cache_mode();
+  void sp_plan_cache_save_rowcount();
+  void sp_plan_cache_replay_rowcount();
+  void sp_plan_cache_save_order();
+  void sp_plan_cache_replay_order();
+  void sp_plan_cache_finish();
   void optimize_keyuse();
   void set_semijoin_info();
   /**

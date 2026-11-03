@@ -1106,6 +1106,8 @@ bool JOIN::optimize(bool finalize_access_paths) {
   */
   if (push_to_engines()) return true;
 
+  sp_plan_cache_finish();
+
   // Make plan visible for EXPLAIN
   set_plan_state(PLAN_READY);
 
@@ -5457,8 +5459,15 @@ bool JOIN::make_join_plan() {
   // Possibly able to create more sargable predicates from const rows.
   if (const_tables && sargables) update_sargable_from_const(sargables);
 
+  sp_plan_mode = sp_plan_cache_mode();
+
   // Make a first estimate of the fanout for each table in the query block.
-  if (estimate_rowcount()) return true;
+  if (sp_plan_mode == Sp_plan_mode::REPLAY) {
+    sp_plan_cache_replay_rowcount();
+  } else {
+    if (estimate_rowcount()) return true;
+    if (sp_plan_mode == Sp_plan_mode::SAVE) sp_plan_cache_save_rowcount();
+  }
 
   /*
     Apply join order hints, with the exception of
@@ -5481,8 +5490,13 @@ bool JOIN::make_join_plan() {
     return true;
 
   // Choose the table order based on analysis done so far.
-  if (Optimize_table_order(thd, this, nullptr).choose_table_order())
-    return true;
+  if (sp_plan_mode == Sp_plan_mode::REPLAY) {
+    sp_plan_cache_replay_order();
+  } else {
+    if (Optimize_table_order(thd, this, nullptr).choose_table_order())
+      return true;
+    if (sp_plan_mode == Sp_plan_mode::SAVE) sp_plan_cache_save_order();
+  }
 
   DBUG_EXECUTE_IF("bug13820776_1", thd->killed = THD::KILL_QUERY;);
   if (thd->killed || thd->is_error()) return true;
@@ -6151,6 +6165,380 @@ bool JOIN::estimate_rowcount() {
     }
   }
   return false;
+}
+
+/**
+  Number of executions that replay the decisions of a stored program
+  statement before a full optimization saves them again.
+*/
+static constexpr uint SP_PLAN_CACHE_REFRESH = 64;
+
+/**
+  What a full optimization of a stored program statement saved for one
+  table: the table identity and statistics the decisions were made for, and
+  what estimate_rowcount() set (row estimates, range analysis results).
+*/
+struct Sp_plan_cache_table {
+  const TABLE_SHARE *share;
+  ulonglong def_version;
+  uint key_capacity;  ///< Number of allocated quick entries.
+  ha_rows stats_records;
+  Key_map keys_in_use_for_query;
+  Key_map covering_keys;
+  /// JOIN_TAB::const_keys before estimate_rowcount()
+  Key_map const_keys;
+  ha_rows found_records;
+  ha_rows records;
+  double read_time;
+  double worst_seeks;
+  Key_map needed_reg;
+  bool skip_records_in_range;
+  Key_map quick_keys;
+  Key_map possible_quick_keys;
+  ha_rows quick_condition_rows;
+  struct Range_estimate {
+    ha_rows rows;
+    uint key_parts;
+    uint n_ranges;
+  };
+  Range_estimate *quick;
+};
+
+/**
+  Optimizer decisions of a statement of a stored program, kept in its
+  Query_block between executions; see JOIN::make_join_plan().
+
+  A statement of a stored program is optimized again on every execution, and
+  for most such statements every execution makes the same decisions: the
+  range analysis finds the same estimates and the join order search the
+  same order and access methods. The cache keeps what estimate_rowcount()
+  and Optimize_table_order::choose_table_order() produced, and later
+  executions use it instead of running them, while every other phase of
+  JOIN::optimize() runs as usual. It is kept only when the final plan does
+  not use range access, so no range has to be built from the new values.
+*/
+struct Sp_plan_cache {
+  /// The saved decisions are those of an eligible plan
+  bool valid;
+  /// The structure of the statement changed (more tables or indexes than
+  /// there is room for): never used again
+  bool disabled;
+  /// Executions that replayed the decisions since they were saved
+  uint uses;
+  uint tables;
+  /// Equal maps also mean equal JOIN::const_tables
+  table_map const_table_map;
+  size_t keyuse_count;
+  struct Settings {
+    ha_rows row_limit;
+    ha_rows select_limit_cnt;
+    ha_rows offset_limit_cnt;
+    ulonglong optimizer_switch;
+    ulong search_depth;
+    ulong prune_level;
+    uint eq_range_index_dive_limit;
+    ulong range_optimizer_max_mem_size;
+    bool operator==(const Settings &) const = default;
+  } settings;
+  Sp_plan_cache_table *table;  ///< [tables], in join_tab order
+  /// Choose_table_order() results
+  struct Saved_position {
+    POSITION position;   ///< Transient table and key pointers are cleared.
+    uint table;
+    size_t key;          ///< Index into keyuse_array, or SIZE_MAX.
+    uint keynr;
+  };
+  Saved_position *order;
+  double best_read;
+  ha_rows best_rowcount;
+  double sort_cost;
+  bool sort_by_tmp_table;
+};
+
+/**
+  Decides how make_join_plan() uses the plan cache of the query block, and
+  prepares the cache for it. Called after the key uses are built and the
+  constant tables are read, before estimate_rowcount().
+
+  The cache applies to a query block of a statement of a stored program that
+  is not a subquery or a set operation and has no subqueries, semi-joins,
+  outer joins, derived tables, table functions, full-text functions,
+  windows, ROLLUP, partitioned tables or information schema tables, and only
+  outside EXPLAIN and the optimizer trace. The decisions are replayed when
+  the tables, their indexes and key uses are those they were saved for, the
+  row counts did not change by more than a factor of two, the optimizer
+  settings and the LIMIT are the same, and fewer than
+  SP_PLAN_CACHE_REFRESH executions replayed them since they were saved.
+
+  @return the mode for this optimization
+*/
+JOIN::Sp_plan_mode JOIN::sp_plan_cache_mode() {
+  if (thd->sp_runtime_ctx == nullptr || thd->stmt_arena->is_regular() ||
+      thd->stmt_arena->mem_root == nullptr || thd->lex->is_explain() ||
+      thd->opt_trace.is_started() ||
+      // The range analysis warns about unusable indexes in this mode.
+      (thd->variables.option_bits & OPTION_SAFE_UPDATES) != 0 ||
+      query_expression()->item != nullptr ||
+      query_expression()->is_set_operation() ||
+      query_block->first_inner_query_expression() != nullptr ||
+      !query_block->sj_nests.empty() || query_block->outer_join != 0 ||
+      query_block->is_recursive() || query_block->has_ft_funcs() ||
+      query_block->materialized_derived_table_count != 0 || has_lateral ||
+      m_windows.elements != 0 || rollup_state != RollupState::NONE ||
+      tables != primary_tables || plan_is_const())
+    return Sp_plan_mode::NONE;
+  DBUG_EXECUTE_IF("sp_plan_cache_off", return Sp_plan_mode::NONE;);
+
+  for (uint i = 0; i < tables; i++) {
+    const Table_ref *const tl = join_tab[i].table_ref;
+    if (tl->uses_materialization() || tl->is_table_function() ||
+        tl->schema_table != nullptr || tl->table->part_info != nullptr)
+      return Sp_plan_mode::NONE;
+  }
+
+  Sp_plan_cache *cache = query_block->sp_plan_cache;
+  if (cache == nullptr) {
+    MEM_ROOT *const mem_root = thd->stmt_arena->mem_root;
+    cache = new (mem_root) Sp_plan_cache();
+    if (cache == nullptr) return Sp_plan_mode::NONE;
+    cache->tables = tables;
+    cache->table = mem_root->ArrayAlloc<Sp_plan_cache_table>(tables);
+    cache->order = mem_root->ArrayAlloc<Sp_plan_cache::Saved_position>(tables);
+    if (cache->table == nullptr || cache->order == nullptr)
+      return Sp_plan_mode::NONE;
+    for (uint i = 0; i < tables; i++) {
+      Sp_plan_cache_table &ct = cache->table[i];
+      ct.key_capacity = join_tab[i].table()->s->keys;
+      ct.quick = mem_root->ArrayAlloc<Sp_plan_cache_table::Range_estimate>(
+          ct.key_capacity);
+      if (ct.key_capacity != 0 && ct.quick == nullptr)
+        return Sp_plan_mode::NONE;
+    }
+    query_block->sp_plan_cache = cache;
+  }
+  if (cache->disabled) return Sp_plan_mode::NONE;
+  if (cache->tables != tables) {
+    cache->disabled = true;
+    return Sp_plan_mode::NONE;
+  }
+
+  const System_variables &vars = thd->variables;
+  const Sp_plan_cache::Settings settings{
+      row_limit, query_expression()->select_limit_cnt,
+      query_expression()->offset_limit_cnt, vars.optimizer_switch,
+      vars.optimizer_search_depth, vars.optimizer_prune_level,
+      vars.eq_range_index_dive_limit, vars.range_optimizer_max_mem_size};
+  bool same =
+      cache->valid && cache->uses < SP_PLAN_CACHE_REFRESH &&
+      cache->const_table_map == const_table_map &&
+      cache->keyuse_count == keyuse_array.size() &&
+      cache->settings == settings;
+  for (uint i = 0; same && i < tables; i++) {
+    const JOIN_TAB *const tab = join_tab + i;
+    const TABLE *const table = tab->table();
+    const Sp_plan_cache_table &ct = cache->table[i];
+    const ha_rows records = table->file->stats.records;
+    same = ct.share == table->s &&
+           ct.def_version == table->s->get_table_def_version() &&
+           ct.keys_in_use_for_query == table->keys_in_use_for_query &&
+           ct.covering_keys == table->covering_keys &&
+           ct.const_keys == tab->const_keys &&
+           records <= 2 * ct.stats_records + 16 &&
+           ct.stats_records <= 2 * records + 16;
+  }
+  /*
+    The key uses follow the condition, which constant folding of routine
+    variables can change, e.g. by removing a branch of an OR. Ref access by
+    a replayed key needs a use of its first part, as POSITION::key points
+    to, that depends only on the tables before it in the plan; see
+    calc_length_and_keyparts().
+  */
+  table_map prefix = const_table_map;
+  for (uint i = const_tables; same && i < tables; i++) {
+    const Sp_plan_cache::Saved_position &saved = cache->order[i];
+    const Table_ref *const tl = join_tab[saved.table].table_ref;
+    if (saved.key != SIZE_MAX) {
+      same = false;
+      for (size_t k = saved.key;
+           !same && k < keyuse_array.size() &&
+           keyuse_array[k].table_ref == tl &&
+           keyuse_array[k].key == saved.keynr && keyuse_array[k].keypart == 0;
+           k++)
+        same = (keyuse_array[k].used_tables & ~prefix) == 0;
+    }
+    prefix |= tl->map();
+  }
+  if (same) {
+    cache->uses++;
+    DBUG_EXECUTE_IF("sp_plan_cache_note", {
+      push_warning(thd, Sql_condition::SL_NOTE, ER_UNKNOWN_ERROR,
+                   "Stored program plan cache: replayed");
+    });
+    return Sp_plan_mode::REPLAY;
+  }
+
+  // Full optimization: save its decisions.
+  for (uint i = 0; i < tables; i++) {
+    if (cache->table[i].key_capacity < join_tab[i].table()->s->keys) {
+      cache->disabled = true;
+      cache->valid = false;
+      return Sp_plan_mode::NONE;
+    }
+  }
+  cache->valid = false;
+  cache->uses = 0;
+  cache->const_table_map = const_table_map;
+  cache->keyuse_count = keyuse_array.size();
+  cache->settings = settings;
+  for (uint i = 0; i < tables; i++) {
+    const JOIN_TAB *const tab = join_tab + i;
+    const TABLE *const table = tab->table();
+    Sp_plan_cache_table &ct = cache->table[i];
+    ct.share = table->s;
+    ct.def_version = table->s->get_table_def_version();
+    ct.stats_records = table->file->stats.records;
+    ct.keys_in_use_for_query = table->keys_in_use_for_query;
+    ct.covering_keys = table->covering_keys;
+    ct.const_keys = tab->const_keys;
+  }
+  return Sp_plan_mode::SAVE;
+}
+
+/**
+  Saves what estimate_rowcount() set for the tables in the plan cache. The
+  decisions are not saved if the range analysis found an always false
+  condition, which made a table constant.
+*/
+void JOIN::sp_plan_cache_save_rowcount() {
+  Sp_plan_cache *const cache = query_block->sp_plan_cache;
+  if (const_table_map != cache->const_table_map) {
+    sp_plan_mode = Sp_plan_mode::NONE;
+    return;
+  }
+  for (uint i = 0; i < tables; i++) {
+    const JOIN_TAB *const tab = join_tab + i;
+    const TABLE *const table = tab->table();
+    Sp_plan_cache_table &ct = cache->table[i];
+    ct.found_records = tab->found_records;
+    ct.records = tab->records();
+    ct.read_time = tab->read_time;
+    ct.worst_seeks = tab->worst_seeks;
+    ct.needed_reg = tab->needed_reg;
+    ct.skip_records_in_range = tab->skip_records_in_range();
+    ct.quick_keys = table->quick_keys;
+    ct.possible_quick_keys = table->possible_quick_keys;
+    ct.quick_condition_rows = table->quick_condition_rows;
+    for (uint k = 0; k < table->s->keys; k++) {
+      if (!table->quick_keys.is_set(k)) continue;
+      ct.quick[k].rows = table->quick_rows[k];
+      ct.quick[k].key_parts = table->quick_key_parts[k];
+      ct.quick[k].n_ranges = table->quick_n_ranges[k];
+    }
+  }
+}
+
+/**
+  estimate_rowcount() for a replayed plan: sets the saved estimates and
+  range analysis results instead of analysing the condition. No range access
+  is set up, a plan that uses one is not saved.
+*/
+void JOIN::sp_plan_cache_replay_rowcount() {
+  const Sp_plan_cache *const cache = query_block->sp_plan_cache;
+  for (uint i = 0; i < tables; i++) {
+    JOIN_TAB *const tab = join_tab + i;
+    TABLE *const table = tab->table();
+    if (tab->type() == JT_SYSTEM || tab->type() == JT_CONST) {
+      tab->set_records(tab->found_records = 1);
+      tab->worst_seeks = table->file->worst_seek_times(1.0);
+      tab->read_time = tab->worst_seeks;
+      continue;
+    }
+    const Sp_plan_cache_table &ct = cache->table[i];
+    add_loose_index_scan_and_skip_scan_keys(this, tab);
+    tab->found_records = ct.found_records;
+    tab->set_records(ct.records);
+    tab->read_time = ct.read_time;
+    tab->worst_seeks = ct.worst_seeks;
+    tab->needed_reg = ct.needed_reg;
+    tab->set_skip_records_in_range(ct.skip_records_in_range);
+    tab->set_range_scan(nullptr);
+    table->quick_keys = ct.quick_keys;
+    table->possible_quick_keys = ct.possible_quick_keys;
+    table->quick_condition_rows = ct.quick_condition_rows;
+    for (uint k = 0; k < table->s->keys; k++) {
+      if (!ct.quick_keys.is_set(k)) continue;
+      table->quick_rows[k] = ct.quick[k].rows;
+      table->quick_key_parts[k] = ct.quick[k].key_parts;
+      table->quick_n_ranges[k] = ct.quick[k].n_ranges;
+    }
+  }
+}
+
+/// Saves the results of Optimize_table_order::choose_table_order().
+void JOIN::sp_plan_cache_save_order() {
+  Sp_plan_cache *const cache = query_block->sp_plan_cache;
+  for (uint i = const_tables; i < tables; i++) {
+    const POSITION &pos = best_positions[i];
+    cache->order[i].position = pos;
+    cache->order[i].position.table = nullptr;
+    cache->order[i].position.key = nullptr;
+    cache->order[i].table = static_cast<uint>(pos.table - join_tab);
+    if (pos.key == nullptr) {
+      cache->order[i].key = SIZE_MAX;
+    } else {
+      cache->order[i].key =
+          static_cast<size_t>(pos.key - keyuse_array.begin());
+      cache->order[i].keynr = pos.key->key;
+    }
+  }
+  cache->best_read = best_read;
+  cache->best_rowcount = best_rowcount;
+  cache->sort_cost = sort_cost;
+  cache->sort_by_tmp_table = sort_by_table == (TABLE *)1;
+}
+
+/**
+  Optimize_table_order::choose_table_order() for a replayed plan: sets the
+  saved join order, access methods and costs. get_best_combination() sets
+  best_ref from best_positions; windowing_cost stays 0, windows are not kept.
+*/
+void JOIN::sp_plan_cache_replay_order() {
+  const Sp_plan_cache *const cache = query_block->sp_plan_cache;
+  query_block->reset_nj_counters();
+  for (uint i = 0; i < const_tables; i++) {
+    positions[i].set_prefix_cost(0.0, 1.0);
+    best_positions[i] = positions[i];
+  }
+  for (uint i = const_tables; i < tables; i++) {
+    POSITION &pos = best_positions[i];
+    pos = cache->order[i].position;
+    pos.table = join_tab + cache->order[i].table;
+    pos.key = cache->order[i].key == SIZE_MAX
+                  ? nullptr
+                  : &keyuse_array.at(cache->order[i].key);
+  }
+  best_read = cache->best_read;
+  best_rowcount = cache->best_rowcount;
+  sort_cost = cache->sort_cost;
+  if (cache->sort_by_tmp_table) sort_by_table = (TABLE *)1;
+}
+
+/**
+  Called when JOIN::optimize() has the final plan. Saved decisions become
+  usable if the plan reads no table with a range or index merge scan or a
+  dynamic range; a replayed plan that does is dropped from the cache.
+*/
+void JOIN::sp_plan_cache_finish() {
+  if (sp_plan_mode == Sp_plan_mode::NONE) return;
+  bool eligible = true;
+  for (uint i = const_tables; eligible && i < primary_tables; i++) {
+    const QEP_TAB *const tab = &qep_tab[i];
+    eligible = tab->range_scan() == nullptr && !tab->dynamic_range() &&
+               tab->type() != JT_RANGE && tab->type() != JT_INDEX_MERGE &&
+               tab->type() != JT_FT;
+  }
+  Sp_plan_cache *const cache = query_block->sp_plan_cache;
+  cache->valid = eligible;
 }
 
 /**
