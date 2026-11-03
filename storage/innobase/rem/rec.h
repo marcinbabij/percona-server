@@ -633,7 +633,8 @@ static inline void rec_offs_make_valid(
 {
   /* offsets are either intended for this particular rec, or to be cached */
   ut_ad(rec || offsets == index->rec_cache.offsets ||
-        offsets == index->rec_cache.fixed_full_offsets);
+        offsets == index->rec_cache.fixed_full_offsets ||
+        offsets == index->rec_cache.fixed_prefix_offsets);
   ut_ad(index);
   ut_ad(offsets);
   ut_ad(rec == nullptr ||
