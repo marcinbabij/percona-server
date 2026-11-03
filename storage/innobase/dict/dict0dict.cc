@@ -2552,8 +2552,10 @@ static void dict_index_build_rec_layout(dict_index_t *index) {
         mem_heap_alloc(index->heap, sizeof(ulint) * offsets_len));
     rec_offs_set_n_alloc(fixed, offsets_len);
     rec_offs_set_n_fields(fixed, n_fields);
-    rec_init_fixed_offsets(index, fixed);
+    /* Set first: rec_offs_make_valid() accepts only cached arrays without a
+    record. */
     index->rec_cache.fixed_full_offsets = fixed;
+    rec_init_fixed_offsets(index, fixed);
   }
 
   /* The leading integer fields for cmp_dtuple_rec_with_match_low(). */
