@@ -1208,8 +1208,9 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
   /* Offsets computed from index->rec_cache.layout, to be compared with the
   ones computed from the field and column objects. */
   std::vector<ulint> layout_offsets;
-  /* Field ends copied from rec_cache.fixed_prefix_offsets. Its base[0] (extra
-  size) is the record's only when no field after the prefix is computed. */
+  /* Field ends copied from rec_cache.fixed_prefix_offsets, and the extra size
+  the prefix copy stores, which is final only when no field after the prefix is
+  computed. */
   std::vector<ulint> prefix_ends;
   bool prefix_extra_checked = false;
   ulint prefix_extra = 0;
@@ -1226,6 +1227,11 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
     ulint null_mask = 1;
     const ulint n = rec_offs_n_fields(offsets);
 
+    /* Extra size when no length byte is read: the cached arrays hold the one
+    of a page record, a temporary file record (temp was reset above) has no
+    REC_N_NEW_EXTRA_BYTES header. */
+    const ulint fixed_extra = (rec - (lens + 1)) | REC_OFFS_COMPACT;
+
     /* All-fixed, no NULL: the field ends do not depend on this record. */
     const ulint *const fixed_full = index->rec_cache.fixed_full_offsets;
     if (fixed_full != nullptr && n <= rec_offs_n_fields(fixed_full) &&
@@ -1233,12 +1239,14 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
       const ulint *const src = rec_offs_base(fixed_full);
 #ifndef UNIV_DEBUG
       ulint *const dst = rec_offs_base(offsets);
-      for (ulint i = 0; i <= n; ++i) {
+      dst[0] = fixed_extra;
+      for (ulint i = 1; i <= n; ++i) {
         dst[i] = src[i];
       }
       return;
 #else
       layout_offsets.assign(src, src + n + 1);
+      layout_offsets[0] = fixed_extra;
 #endif /* UNIV_DEBUG */
     }
 
@@ -1253,7 +1261,8 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
       const ulint take = n < n_prefix ? n : n_prefix;
 #ifndef UNIV_DEBUG
       ulint *const dst = rec_offs_base(offsets);
-      for (ulint i = 0; i <= take; ++i) {
+      dst[0] = fixed_extra;
+      for (ulint i = 1; i <= take; ++i) {
         dst[i] = src[i];
       }
       if (n <= n_prefix) {
@@ -1270,7 +1279,7 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
 #else
       prefix_ends.assign(src + 1, src + take + 1);
       prefix_extra_checked = n <= n_prefix;
-      prefix_extra = src[0];
+      prefix_extra = fixed_extra;
 #endif /* UNIV_DEBUG */
     }
 
