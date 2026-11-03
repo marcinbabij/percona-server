@@ -1195,6 +1195,11 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
     ulint null_mask = 1;
     const ulint n = rec_offs_n_fields(offsets);
 
+    /* Extra size when no length byte is read: the cached arrays hold the one
+    of a page record, a temporary file record (temp was reset above) has no
+    REC_N_NEW_EXTRA_BYTES header. */
+    const ulint fixed_extra = (rec - (lens + 1)) | REC_OFFS_COMPACT;
+
     /* All-fixed, no NULL: the field ends do not depend on this record. */
     const ulint *const fixed_full = index->rec_cache.fixed_full_offsets;
     if (fixed_full != nullptr && n <= rec_offs_n_fields(fixed_full) &&
@@ -1202,12 +1207,14 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
       const ulint *const src = rec_offs_base(fixed_full);
 #ifndef UNIV_DEBUG
       ulint *const dst = rec_offs_base(offsets);
-      for (ulint i = 0; i <= n; ++i) {
+      dst[0] = fixed_extra;
+      for (ulint i = 1; i <= n; ++i) {
         dst[i] = src[i];
       }
       return;
 #else
       layout_offsets.assign(src, src + n + 1);
+      layout_offsets[0] = fixed_extra;
 #endif /* UNIV_DEBUG */
     }
 
