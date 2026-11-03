@@ -663,7 +663,6 @@ void Open_tables_state::set_open_tables_state(Open_tables_state *state) {
   this->extra_lock = state->extra_lock;
 
   this->locked_tables_mode = state->locked_tables_mode;
-  this->sp_keep_tables = state->sp_keep_tables;
 
   this->state_flags = state->state_flags;
 
@@ -676,7 +675,6 @@ void Open_tables_state::reset_open_tables_state() {
   lock = nullptr;
   extra_lock = nullptr;
   locked_tables_mode = LTM_NONE;
-  sp_keep_tables = false;
   state_flags = 0U;
   reset_reprepare_observers();
 }
@@ -1392,11 +1390,6 @@ void THD::cleanup(void) {
     xa::Transaction_cache::remove(trn_ctx);
   }
 
-  if (sp_keep_tables) {
-    sp_keep_tables = false;
-    if (locked_tables_mode == LTM_PRELOCKED) leave_locked_tables_mode();
-    close_thread_tables(this);
-  }
   locked_tables_list.unlock_locked_tables(this);
   mysql_ha_cleanup(this);
 

@@ -1741,43 +1741,6 @@ void close_thread_tables(THD *thd) {
   if (thd->open_tables) close_open_tables(thd);
 }
 
-void release_kept_sp_tables(THD *thd) {
-  if (!thd->sp_keep_tables) return;
-  thd->sp_keep_tables = false;
-  if (thd->locked_tables_mode == LTM_PRELOCKED) thd->leave_locked_tables_mode();
-  close_thread_tables(thd);
-}
-
-bool keep_sp_tables(THD *thd) {
-  if (thd->sp_keep_tables || thd->sp_runtime_ctx == nullptr || thd->is_error() ||
-      thd->killed || !thd->in_multi_stmt_transaction_mode() ||
-      mysql_bin_log.is_open() || thd->locked_tables_mode != LTM_NONE ||
-      thd->lock == nullptr || thd->open_tables == nullptr)
-    return false;
-  switch (thd->lex->sql_command) {
-    case SQLCOM_SELECT:
-    case SQLCOM_INSERT:
-    case SQLCOM_INSERT_SELECT:
-    case SQLCOM_UPDATE:
-    case SQLCOM_UPDATE_MULTI:
-    case SQLCOM_DELETE:
-    case SQLCOM_DELETE_MULTI:
-      break;
-    default:
-      return false;
-  }
-  /*
-    Same hand-off as the prelocked branch of close_thread_tables(): the
-    handler locks stay, the tables are free for the next statement, and
-    that statement must not lock them again.
-  */
-  mark_used_tables_as_free_for_reuse(thd, thd->open_tables);
-  thd->lex->lock_tables_state = Query_tables_list::LTS_NOT_LOCKED;
-  thd->enter_locked_tables_mode(LTM_PRELOCKED);
-  thd->sp_keep_tables = true;
-  return true;
-}
-
 /**
   Helper function which returns TABLE to Table Cache or closes if
   table is marked as needing re-open.
@@ -3024,15 +2987,8 @@ bool open_table(THD *thd, Table_ref *table_list, Open_table_context *ot_ctx) {
             table->query_id != thd->get_query_id() && /* skip tables already used */
             (thd->locked_tables_mode == LTM_LOCK_TABLES ||
              table->query_id == 0)) {
-          thr_lock_type want = table_list->lock_descriptor().type;
-          if (thd->sp_keep_tables) {
-            if (want == TL_WRITE_DEFAULT)
-              want = thd->update_lock_default;
-            else if (want == TL_WRITE_CONCURRENT_DEFAULT)
-              want = thd->insert_lock_default;
-          }
-          const int distance =
-              (int)table->reginfo.lock_type - (int)want;
+          const int distance = ((int)table->reginfo.lock_type -
+                                (int)table_list->lock_descriptor().type);
 
           /*
             Find a table that either has the exact lock type requested,
@@ -3063,17 +3019,12 @@ bool open_table(THD *thd, Table_ref *table_list, Open_table_context *ot_ctx) {
         }
       }
     }
-    if (best_table && !(thd->sp_keep_tables && best_distance < 0)) {
+    if (best_table) {
       table = best_table;
       table->query_id = thd->get_query_id();
       DBUG_PRINT("info", ("Using locked table"));
       goto reset;
     }
-    /*
-      No free instance with a strong enough lock. Open another one and lock
-      it for this statement. A later statement can reuse that instance.
-    */
-    if (thd->sp_keep_tables) goto sp_keep_open_new;
     /*
       Is this table a view and not a base table?
       (it is work around to allow to open view with locked tables,
@@ -3129,20 +3080,12 @@ bool open_table(THD *thd, Table_ref *table_list, Open_table_context *ot_ctx) {
       so we may only end up here if the table did not exist when
       locked tables list was created.
     */
-    /*
-      Tables kept across statements of one procedure transaction are not a
-      full prelocking list. A table used for the first time in a later
-      statement is opened on the normal path and then stays in the set.
-    */
-    if (thd->sp_keep_tables) goto sp_keep_open_new;
     if (thd->locked_tables_mode == LTM_PRELOCKED)
       my_error(ER_NO_SUCH_TABLE, MYF(0), table_list->db, table_list->alias);
     else
       my_error(ER_TABLE_NOT_LOCKED, MYF(0), alias);
     return true;
   }
-
-sp_keep_open_new:
 
   // Non pre-locked/LOCK TABLES mode, and not using secondary storage engine.
   // This is the normal use case.
@@ -6182,85 +6125,8 @@ static bool set_non_locking_read_for_ACL_table(THD *thd, Table_ref *tl,
   @retval  true   Error, reported.
 */
 
-/**
-  Bind every table of this statement to an instance already kept open for
-  the procedure transaction. Returns false when any table is missing or
-  its lock is too weak, without changing the open list.
-*/
-static bool reuse_kept_sp_tables(THD *thd, Table_ref **start, uint *counter) {
-  if (!thd->sp_keep_tables || start == nullptr || *start == nullptr)
-    return false;
-  Table_ref *const end = thd->lex->first_not_own_table();
-  TABLE *chosen[64];
-  Table_ref *refs[64];
-  uint n = 0;
-  for (Table_ref *tr = *start; tr != nullptr && tr != end;
-       tr = tr->next_global) {
-    if (tr->is_view() || tr->is_derived() || is_temporary_table(tr) ||
-        tr->schema_table != nullptr || tr->is_placeholder() ||
-        tr->open_strategy != Table_ref::OPEN_NORMAL)
-      return false;
-    const char *key = nullptr;
-    const size_t key_length = get_table_def_key(tr, &key);
-    TABLE *best = nullptr;
-    int best_distance = INT_MAX;
-    for (TABLE *table = thd->open_tables; table != nullptr;
-         table = table->next) {
-      if (table->s->table_cache_key.length != key_length ||
-          memcmp(table->s->table_cache_key.str, key, key_length) != 0)
-        continue;
-      if (my_strcasecmp(system_charset_info, table->alias, tr->alias) != 0)
-        continue;
-      if (table->query_id != 0) continue;
-      bool taken = false;
-      for (uint i = 0; i < n; ++i)
-        if (chosen[i] == table) taken = true;
-      if (taken) continue;
-      /*
-        UPDATE arrives as TL_WRITE_DEFAULT, which is above the lock actually
-        taken (update_lock_default, usually TL_WRITE_ALLOW_WRITE). Compare
-        the resolved types or every later update misses this cache.
-      */
-      thr_lock_type want = tr->lock_descriptor().type;
-      if (want == TL_WRITE_DEFAULT)
-        want = thd->update_lock_default;
-      else if (want == TL_WRITE_CONCURRENT_DEFAULT)
-        want = thd->insert_lock_default;
-      const int distance =
-          static_cast<int>(table->reginfo.lock_type) - static_cast<int>(want);
-      if (distance < 0) continue;
-      if (distance < best_distance) {
-        best = table;
-        best_distance = distance;
-        if (distance == 0) break;
-      }
-    }
-    if (best == nullptr || n == sizeof(chosen) / sizeof(chosen[0]))
-      return false;
-    chosen[n] = best;
-    refs[n] = tr;
-    ++n;
-  }
-  if (n == 0) return false;
-  *counter = 0;
-  for (uint i = 0; i < n; ++i) {
-    TABLE *table = chosen[i];
-    Table_ref *tr = refs[i];
-    table->reset();
-    table->set_created();
-    table->query_id = thd->get_query_id();
-    tr->set_updatable();
-    tr->set_insertable();
-    tr->table = table;
-    table->init(thd, tr);
-    ++(*counter);
-  }
-  return true;
-}
-
 bool open_tables(THD *thd, Table_ref **start, uint *counter, uint flags,
                  Prelocking_strategy *prelocking_strategy) {
-  if (reuse_kept_sp_tables(thd, start, counter)) return false;
   /*
     We use pointers to "next_global" member in the last processed
     Table_ref element and to the "next" member in the last processed
@@ -6318,7 +6184,7 @@ restart:
   */
   if (!(flags & (MYSQL_OPEN_HAS_MDL_LOCK | MYSQL_OPEN_FORCE_SHARED_MDL |
                  MYSQL_OPEN_FORCE_SHARED_HIGH_PRIO_MDL))) {
-    if (thd->locked_tables_mode && !thd->sp_keep_tables) {
+    if (thd->locked_tables_mode) {
       /*
         Under LOCK TABLES, we can't acquire new locks, so we instead
         need to check if appropriate locks were pre-acquired.
@@ -6581,9 +6447,7 @@ restart:
 
     /* Set appropriate TABLE::lock_type. */
     if (tbl && tables->lock_descriptor().type != TL_UNLOCK &&
-        (!thd->locked_tables_mode ||
-         (thd->sp_keep_tables &&
-          tbl->file->get_lock_type() == F_UNLCK))) {
+        !thd->locked_tables_mode) {
       if (tables->lock_descriptor().type == TL_WRITE_DEFAULT)
         tbl->reginfo.lock_type = thd->update_lock_default;
       else if (tables->lock_descriptor().type == TL_WRITE_CONCURRENT_DEFAULT)
@@ -7524,33 +7388,6 @@ static void mark_real_tables_as_free_for_reuse(Table_ref *table_list) {
   @retval true          A lock wait timeout, deadlock or out of memory.
 */
 
-static bool lock_new_kept_tables(THD *thd, Table_ref *tables, uint flags) {
-  TABLE *extra[64];
-  uint nextra = 0;
-  Table_ref *const first_not_own = thd->lex->first_not_own_table();
-  for (Table_ref *table = tables; table && table != first_not_own;
-       table = table->next_global) {
-    if (table->is_placeholder() || table->table == nullptr) continue;
-    if (table->table->file->get_lock_type() != F_UNLCK) continue;
-    if (nextra == sizeof(extra) / sizeof(extra[0])) return true;
-    extra[nextra++] = table->table;
-  }
-  if (nextra == 0) return false;
-  MYSQL_LOCK *lock = mysql_lock_tables(thd, extra, nextra, flags);
-  if (lock == nullptr) return true;
-  if (thd->lock == nullptr) {
-    thd->lock = lock;
-    return false;
-  }
-  MYSQL_LOCK *merged = mysql_lock_merge(thd->lock, lock);
-  if (merged == nullptr) {
-    mysql_unlock_tables(thd, lock);
-    return true;
-  }
-  thd->lock = merged;
-  return false;
-}
-
 bool lock_tables(THD *thd, Table_ref *tables, uint count, uint flags) {
   Table_ref *table;
 
@@ -7694,9 +7531,6 @@ bool lock_tables(THD *thd, Table_ref *tables, uint count, uint flags) {
             should be adjusted to not to call ha_external_lock in sub-statement
             mode (similar to how code in close_thread_table() behaves).
     */
-    if (thd->sp_keep_tables && lock_new_kept_tables(thd, tables, flags))
-      return true;
-
     if (in_LTM(thd)) {
       for (table = tables; table; table = table->next_global) {
         TABLE *tbl = table->table;

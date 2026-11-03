@@ -719,12 +719,6 @@ class Open_tables_state {
     of the main statement is called.
   */
   enum enum_locked_tables_mode locked_tables_mode;
-  /*
-    Tables of a stored procedure were left open for the next statement of
-    the same transaction. Not the prelocking list of a CALL: a statement
-    may use a table that is not open yet, and COMMIT drops the set.
-  */
-  bool sp_keep_tables{false};
 
   enum enum_flags {
     BACKUPS_AVAIL = (1U << 0), /* There are backups available. */

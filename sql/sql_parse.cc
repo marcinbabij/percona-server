@@ -3510,12 +3510,6 @@ int mysql_execute_command(THD *thd, bool first_level) {
     not run in it's own transaction it may simply never appear on
     the slave in case the outside transaction rolls back.
   */
-  if (thd->sp_keep_tables &&
-      (lex->sql_command == SQLCOM_BEGIN || lex->sql_command == SQLCOM_COMMIT ||
-       lex->sql_command == SQLCOM_ROLLBACK ||
-       stmt_causes_implicit_commit(thd, CF_IMPLICIT_COMMIT_BEGIN)))
-    release_kept_sp_tables(thd);
-
   if (stmt_causes_implicit_commit(thd, CF_IMPLICIT_COMMIT_BEGIN)) {
     /*
       Note that this should never happen inside of stored functions
@@ -5257,11 +5251,9 @@ finish:
 
   lex->cleanup(true);
 
-  /* Free tables, or keep them for the next statement of this procedure. */
+  /* Free tables */
   THD_STAGE_INFO(thd, stage_closing_tables);
-  if (thd->is_error() || thd->killed || thd->sp_runtime_ctx == nullptr)
-    release_kept_sp_tables(thd);
-  if (!keep_sp_tables(thd)) close_thread_tables(thd);
+  close_thread_tables(thd);
 
   // Rollback any item transformations made during optimization and execution
   thd->rollback_item_tree_changes();
