@@ -2556,8 +2556,10 @@ static void dict_index_build_rec_layout(dict_index_t *index) {
         mem_heap_alloc(index->heap, sizeof(ulint) * offsets_len));
     rec_offs_set_n_alloc(fixed, offsets_len);
     rec_offs_set_n_fields(fixed, n_fields);
-    rec_init_fixed_offsets(index, fixed);
+    /* Set first: rec_offs_make_valid() accepts only cached arrays without a
+    record. */
     index->rec_cache.fixed_full_offsets = fixed;
+    rec_init_fixed_offsets(index, fixed);
   } else if (n_fields > 0 && n_fields <= REC_MAX_N_FIELDS) {
     /* Leading fixed-length fields still have constant ends when none of
     them is NULL. The first variable-length field stops the prefix. */
