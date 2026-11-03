@@ -591,11 +591,11 @@ THD::Attachable_trx_rw::Attachable_trx_rw(THD *thd)
   thd->get_transaction()->xid_state()->set_state(XID_STATE::XA_NOTR);
 }
 
-void THD::enter_stage_slow(const PSI_stage_info *new_stage,
-                           PSI_stage_info *old_stage,
-                           const char *calling_func [[maybe_unused]],
-                           const char *calling_file,
-                           const unsigned int calling_line) {
+void THD::enter_stage(const PSI_stage_info *new_stage,
+                      PSI_stage_info *old_stage,
+                      const char *calling_func [[maybe_unused]],
+                      const char *calling_file,
+                      const unsigned int calling_line) {
   DBUG_PRINT("THD::enter_stage",
              ("'%s' %s:%d", new_stage ? new_stage->m_name : "", calling_file,
               calling_line));
