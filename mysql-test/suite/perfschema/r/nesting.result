@@ -119,119 +119,112 @@ and (end_event_id <= @marker_end)
 ) all_events
 order by relative_event_id asc;
 relative_event_id	relative_end_event_id	event_name	comment	nesting_event_type	relative_nesting_event_id
-0	15	statement/sql/select	select "MARKER_BEGIN" as marker	NULL	NULL
-1	4	stage/sql/starting	(stage)	STATEMENT	0
-2	2	wait/synch/mutex/sql/THD::LOCK_thd_data	lock	STAGE	1
-3	3	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	1
-4	4	wait/io/file/sql/query_log	write	STAGE	1
-5	5	stage/sql/checking permissions	(stage)	STATEMENT	0
-6	6	stage/sql/Opening tables	(stage)	STATEMENT	0
-7	7	stage/sql/init	(stage)	STATEMENT	0
-8	8	stage/sql/optimizing	(stage)	STATEMENT	0
-9	9	stage/sql/executing	(stage)	STATEMENT	0
-10	10	stage/sql/end	(stage)	STATEMENT	0
-11	11	stage/sql/query end	(stage)	STATEMENT	0
-12	12	stage/sql/closing tables	(stage)	STATEMENT	0
-13	13	stage/sql/freeing items	(stage)	STATEMENT	0
-14	15	stage/sql/cleaning up	(stage)	STATEMENT	0
-15	15	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	14
-16	16	idle	idle	NULL	NULL
-17	32	statement/sql/select	select "This is simple statement one" as payload	NULL	NULL
-18	21	stage/sql/starting	(stage)	STATEMENT	17
-19	19	wait/synch/mutex/sql/THD::LOCK_thd_data	lock	STAGE	18
-20	20	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	18
-21	21	wait/io/file/sql/query_log	write	STAGE	18
-22	22	stage/sql/checking permissions	(stage)	STATEMENT	17
-23	23	stage/sql/Opening tables	(stage)	STATEMENT	17
-24	24	stage/sql/init	(stage)	STATEMENT	17
-25	25	stage/sql/optimizing	(stage)	STATEMENT	17
-26	26	stage/sql/executing	(stage)	STATEMENT	17
-27	27	stage/sql/end	(stage)	STATEMENT	17
-28	28	stage/sql/query end	(stage)	STATEMENT	17
-29	29	stage/sql/closing tables	(stage)	STATEMENT	17
-30	30	stage/sql/freeing items	(stage)	STATEMENT	17
-31	32	stage/sql/cleaning up	(stage)	STATEMENT	17
-32	32	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	31
-33	33	idle	idle	NULL	NULL
-34	49	statement/sql/select	select "This is simple statement two" as payload	NULL	NULL
-35	38	stage/sql/starting	(stage)	STATEMENT	34
-36	36	wait/synch/mutex/sql/THD::LOCK_thd_data	lock	STAGE	35
-37	37	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	35
-38	38	wait/io/file/sql/query_log	write	STAGE	35
-39	39	stage/sql/checking permissions	(stage)	STATEMENT	34
-40	40	stage/sql/Opening tables	(stage)	STATEMENT	34
-41	41	stage/sql/init	(stage)	STATEMENT	34
-42	42	stage/sql/optimizing	(stage)	STATEMENT	34
-43	43	stage/sql/executing	(stage)	STATEMENT	34
-44	44	stage/sql/end	(stage)	STATEMENT	34
-45	45	stage/sql/query end	(stage)	STATEMENT	34
-46	46	stage/sql/closing tables	(stage)	STATEMENT	34
-47	47	stage/sql/freeing items	(stage)	STATEMENT	34
-48	49	stage/sql/cleaning up	(stage)	STATEMENT	34
-49	49	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	48
-50	50	idle	idle	NULL	NULL
-51	65	statement/sql/select	select "This is the first part of a multi query" as payload	NULL	NULL
-52	56	stage/sql/starting	(stage)	STATEMENT	51
-53	53	wait/synch/mutex/sql/THD::LOCK_thd_data	lock	STAGE	52
-54	54	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	52
-55	55	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	52
-56	56	wait/io/file/sql/query_log	write	STAGE	52
-57	57	stage/sql/checking permissions	(stage)	STATEMENT	51
-58	58	stage/sql/Opening tables	(stage)	STATEMENT	51
-59	59	stage/sql/init	(stage)	STATEMENT	51
-60	60	stage/sql/optimizing	(stage)	STATEMENT	51
-61	61	stage/sql/executing	(stage)	STATEMENT	51
-62	62	stage/sql/end	(stage)	STATEMENT	51
-63	63	stage/sql/query end	(stage)	STATEMENT	51
-64	64	stage/sql/closing tables	(stage)	STATEMENT	51
-65	65	stage/sql/freeing items	(stage)	STATEMENT	51
-66	80	statement/sql/select	select "And this is the second part of a multi query" as payload	NULL	NULL
-67	71	stage/sql/starting	(stage)	STATEMENT	66
-68	68	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	67
-69	69	wait/synch/mutex/sql/THD::LOCK_thd_data	lock	STAGE	67
-70	70	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	67
-71	71	wait/io/file/sql/query_log	write	STAGE	67
-72	72	stage/sql/checking permissions	(stage)	STATEMENT	66
-73	73	stage/sql/Opening tables	(stage)	STATEMENT	66
-74	74	stage/sql/init	(stage)	STATEMENT	66
-75	75	stage/sql/optimizing	(stage)	STATEMENT	66
-76	76	stage/sql/executing	(stage)	STATEMENT	66
-77	77	stage/sql/end	(stage)	STATEMENT	66
-78	78	stage/sql/query end	(stage)	STATEMENT	66
-79	79	stage/sql/closing tables	(stage)	STATEMENT	66
-80	80	stage/sql/freeing items	(stage)	STATEMENT	66
-81	96	statement/sql/select	select "With a third part to make things complete" as payload	NULL	NULL
-82	85	stage/sql/starting	(stage)	STATEMENT	81
-83	83	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	82
-84	84	wait/synch/mutex/sql/THD::LOCK_thd_data	lock	STAGE	82
-85	85	wait/io/file/sql/query_log	write	STAGE	82
-86	86	stage/sql/checking permissions	(stage)	STATEMENT	81
-87	87	stage/sql/Opening tables	(stage)	STATEMENT	81
-88	88	stage/sql/init	(stage)	STATEMENT	81
-89	89	stage/sql/optimizing	(stage)	STATEMENT	81
-90	90	stage/sql/executing	(stage)	STATEMENT	81
-91	91	stage/sql/end	(stage)	STATEMENT	81
-92	92	stage/sql/query end	(stage)	STATEMENT	81
-93	93	stage/sql/closing tables	(stage)	STATEMENT	81
-94	94	stage/sql/freeing items	(stage)	STATEMENT	81
-95	96	stage/sql/cleaning up	(stage)	STATEMENT	81
-96	96	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	95
-97	97	idle	idle	NULL	NULL
-98	113	statement/sql/select	select "MARKER_END" as marker	NULL	NULL
-99	102	stage/sql/starting	(stage)	STATEMENT	98
-100	100	wait/synch/mutex/sql/THD::LOCK_thd_data	lock	STAGE	99
-101	101	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	99
-102	102	wait/io/file/sql/query_log	write	STAGE	99
-103	103	stage/sql/checking permissions	(stage)	STATEMENT	98
-104	104	stage/sql/Opening tables	(stage)	STATEMENT	98
-105	105	stage/sql/init	(stage)	STATEMENT	98
-106	106	stage/sql/optimizing	(stage)	STATEMENT	98
-107	107	stage/sql/executing	(stage)	STATEMENT	98
-108	108	stage/sql/end	(stage)	STATEMENT	98
-109	109	stage/sql/query end	(stage)	STATEMENT	98
-110	110	stage/sql/closing tables	(stage)	STATEMENT	98
-111	111	stage/sql/freeing items	(stage)	STATEMENT	98
-112	113	stage/sql/cleaning up	(stage)	STATEMENT	98
-113	113	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	112
+0	14	statement/sql/select	select "MARKER_BEGIN" as marker	NULL	NULL
+1	3	stage/sql/starting	(stage)	STATEMENT	0
+2	2	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	1
+3	3	wait/io/file/sql/query_log	write	STAGE	1
+4	4	stage/sql/checking permissions	(stage)	STATEMENT	0
+5	5	stage/sql/Opening tables	(stage)	STATEMENT	0
+6	6	stage/sql/init	(stage)	STATEMENT	0
+7	7	stage/sql/optimizing	(stage)	STATEMENT	0
+8	8	stage/sql/executing	(stage)	STATEMENT	0
+9	9	stage/sql/end	(stage)	STATEMENT	0
+10	10	stage/sql/query end	(stage)	STATEMENT	0
+11	11	stage/sql/closing tables	(stage)	STATEMENT	0
+12	12	stage/sql/freeing items	(stage)	STATEMENT	0
+13	14	stage/sql/cleaning up	(stage)	STATEMENT	0
+14	14	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	13
+15	15	idle	idle	NULL	NULL
+16	30	statement/sql/select	select "This is simple statement one" as payload	NULL	NULL
+17	19	stage/sql/starting	(stage)	STATEMENT	16
+18	18	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	17
+19	19	wait/io/file/sql/query_log	write	STAGE	17
+20	20	stage/sql/checking permissions	(stage)	STATEMENT	16
+21	21	stage/sql/Opening tables	(stage)	STATEMENT	16
+22	22	stage/sql/init	(stage)	STATEMENT	16
+23	23	stage/sql/optimizing	(stage)	STATEMENT	16
+24	24	stage/sql/executing	(stage)	STATEMENT	16
+25	25	stage/sql/end	(stage)	STATEMENT	16
+26	26	stage/sql/query end	(stage)	STATEMENT	16
+27	27	stage/sql/closing tables	(stage)	STATEMENT	16
+28	28	stage/sql/freeing items	(stage)	STATEMENT	16
+29	30	stage/sql/cleaning up	(stage)	STATEMENT	16
+30	30	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	29
+31	31	idle	idle	NULL	NULL
+32	46	statement/sql/select	select "This is simple statement two" as payload	NULL	NULL
+33	35	stage/sql/starting	(stage)	STATEMENT	32
+34	34	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	33
+35	35	wait/io/file/sql/query_log	write	STAGE	33
+36	36	stage/sql/checking permissions	(stage)	STATEMENT	32
+37	37	stage/sql/Opening tables	(stage)	STATEMENT	32
+38	38	stage/sql/init	(stage)	STATEMENT	32
+39	39	stage/sql/optimizing	(stage)	STATEMENT	32
+40	40	stage/sql/executing	(stage)	STATEMENT	32
+41	41	stage/sql/end	(stage)	STATEMENT	32
+42	42	stage/sql/query end	(stage)	STATEMENT	32
+43	43	stage/sql/closing tables	(stage)	STATEMENT	32
+44	44	stage/sql/freeing items	(stage)	STATEMENT	32
+45	46	stage/sql/cleaning up	(stage)	STATEMENT	32
+46	46	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	45
+47	47	idle	idle	NULL	NULL
+48	61	statement/sql/select	select "This is the first part of a multi query" as payload	NULL	NULL
+49	52	stage/sql/starting	(stage)	STATEMENT	48
+50	50	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	49
+51	51	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	49
+52	52	wait/io/file/sql/query_log	write	STAGE	49
+53	53	stage/sql/checking permissions	(stage)	STATEMENT	48
+54	54	stage/sql/Opening tables	(stage)	STATEMENT	48
+55	55	stage/sql/init	(stage)	STATEMENT	48
+56	56	stage/sql/optimizing	(stage)	STATEMENT	48
+57	57	stage/sql/executing	(stage)	STATEMENT	48
+58	58	stage/sql/end	(stage)	STATEMENT	48
+59	59	stage/sql/query end	(stage)	STATEMENT	48
+60	60	stage/sql/closing tables	(stage)	STATEMENT	48
+61	61	stage/sql/freeing items	(stage)	STATEMENT	48
+62	75	statement/sql/select	select "And this is the second part of a multi query" as payload	NULL	NULL
+63	66	stage/sql/starting	(stage)	STATEMENT	62
+64	64	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	63
+65	65	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	63
+66	66	wait/io/file/sql/query_log	write	STAGE	63
+67	67	stage/sql/checking permissions	(stage)	STATEMENT	62
+68	68	stage/sql/Opening tables	(stage)	STATEMENT	62
+69	69	stage/sql/init	(stage)	STATEMENT	62
+70	70	stage/sql/optimizing	(stage)	STATEMENT	62
+71	71	stage/sql/executing	(stage)	STATEMENT	62
+72	72	stage/sql/end	(stage)	STATEMENT	62
+73	73	stage/sql/query end	(stage)	STATEMENT	62
+74	74	stage/sql/closing tables	(stage)	STATEMENT	62
+75	75	stage/sql/freeing items	(stage)	STATEMENT	62
+76	90	statement/sql/select	select "With a third part to make things complete" as payload	NULL	NULL
+77	79	stage/sql/starting	(stage)	STATEMENT	76
+78	78	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	77
+79	79	wait/io/file/sql/query_log	write	STAGE	77
+80	80	stage/sql/checking permissions	(stage)	STATEMENT	76
+81	81	stage/sql/Opening tables	(stage)	STATEMENT	76
+82	82	stage/sql/init	(stage)	STATEMENT	76
+83	83	stage/sql/optimizing	(stage)	STATEMENT	76
+84	84	stage/sql/executing	(stage)	STATEMENT	76
+85	85	stage/sql/end	(stage)	STATEMENT	76
+86	86	stage/sql/query end	(stage)	STATEMENT	76
+87	87	stage/sql/closing tables	(stage)	STATEMENT	76
+88	88	stage/sql/freeing items	(stage)	STATEMENT	76
+89	90	stage/sql/cleaning up	(stage)	STATEMENT	76
+90	90	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	89
+91	91	idle	idle	NULL	NULL
+92	106	statement/sql/select	select "MARKER_END" as marker	NULL	NULL
+93	95	stage/sql/starting	(stage)	STATEMENT	92
+94	94	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	93
+95	95	wait/io/file/sql/query_log	write	STAGE	93
+96	96	stage/sql/checking permissions	(stage)	STATEMENT	92
+97	97	stage/sql/Opening tables	(stage)	STATEMENT	92
+98	98	stage/sql/init	(stage)	STATEMENT	92
+99	99	stage/sql/optimizing	(stage)	STATEMENT	92
+100	100	stage/sql/executing	(stage)	STATEMENT	92
+101	101	stage/sql/end	(stage)	STATEMENT	92
+102	102	stage/sql/query end	(stage)	STATEMENT	92
+103	103	stage/sql/closing tables	(stage)	STATEMENT	92
+104	104	stage/sql/freeing items	(stage)	STATEMENT	92
+105	106	stage/sql/cleaning up	(stage)	STATEMENT	92
+106	106	wait/synch/mutex/sql/THD::LOCK_thd_query	lock	STAGE	105
 Warnings:
 Warning	1681	'FLUSH PRIVILEGES' is deprecated and will be removed in a future release.
