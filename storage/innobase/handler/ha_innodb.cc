@@ -12240,6 +12240,9 @@ next_record:
     converted to storage byte order used in the search
     tuple. */
     innobase_fts_create_doc_id_key(tuple, index, &search_doc_id);
+    /* search_tuple now holds the FTS_DOC_ID_INDEX types: the next
+    init_search_tuples_types() must copy the types again. */
+    m_prebuilt->tuple_types_index = nullptr;
 
     auto ret = innobase_srv_conc_enter_innodb(m_prebuilt);
 
