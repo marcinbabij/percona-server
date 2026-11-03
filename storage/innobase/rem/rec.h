@@ -1208,6 +1208,11 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
   /* Offsets computed from index->rec_cache.layout, to be compared with the
   ones computed from the field and column objects. */
   std::vector<ulint> layout_offsets;
+  /* Field ends copied from rec_cache.fixed_prefix_offsets. Its base[0] (extra
+  size) is the record's only when no field after the prefix is computed. */
+  std::vector<ulint> prefix_ends;
+  bool prefix_extra_checked = false;
+  ulint prefix_extra = 0;
 #endif /* UNIV_DEBUG */
 
   if (rec_insert_state == INSERTED_INTO_TABLE_WITH_NO_INSTANT_NO_VERSION &&
@@ -1263,9 +1268,9 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
       }
       null_mask = 1UL << skip;
 #else
-      if (layout_offsets.empty()) {
-        layout_offsets.assign(src, src + take + 1);
-      }
+      prefix_ends.assign(src + 1, src + take + 1);
+      prefix_extra_checked = n <= n_prefix;
+      prefix_extra = src[0];
 #endif /* UNIV_DEBUG */
     }
 
@@ -1355,6 +1360,11 @@ inline void rec_init_offsets_comp_ordinary(const rec_t *rec, bool temp,
       ut_ad(layout_offsets.size() <= n + 1);
       ut_ad(std::equal(layout_offsets.begin(), layout_offsets.end(),
                        rec_offs_base(offsets)));
+    }
+    if (!prefix_ends.empty()) {
+      ut_ad(std::equal(prefix_ends.begin(), prefix_ends.end(),
+                       rec_offs_base(offsets) + 1));
+      ut_ad(!prefix_extra_checked || prefix_extra == *rec_offs_base(offsets));
     }
     layout_offsets.assign(rec_offs_base(offsets),
                           rec_offs_base(offsets) + n + 1);
