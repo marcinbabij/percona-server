@@ -946,11 +946,13 @@ AccessPath *make_unique_point_path(MEM_ROOT *return_mem_root, TABLE *table,
     if (part < plan.num_used_key_parts) key_length += kp.store_length;
   }
 
-  uchar *key = return_mem_root->ArrayAlloc<uchar>(key_length);
+  /* QUICK_RANGE copies one byte more than the key length. */
+  uchar *key = return_mem_root->ArrayAlloc<uchar>(key_length + 1);
   QUICK_RANGE **ranges = return_mem_root->ArrayAlloc<QUICK_RANGE *>(1);
   AccessPath *path = new (return_mem_root) AccessPath;
   if (key == nullptr || ranges == nullptr || path == nullptr) return nullptr;
   key_copy(key, table->record[0], key_info, key_length);
+  key[key_length] = 0;
   ranges[0] = new (return_mem_root)
       QUICK_RANGE(return_mem_root, key, key_length, plan.min_keypart_map, key,
                   key_length, plan.max_keypart_map, plan.range_flag,
