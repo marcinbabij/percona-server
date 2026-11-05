@@ -6719,25 +6719,31 @@ namespace {
   Cache of records_in_range() estimates for statements of stored programs.
   Such a statement is optimized again on every execution, and each index
   dive is a B-tree descent; the estimates only steer the plan choice, so
-  reusing the previous one is safe. The key is the statement's LEX, which
-  lives as long as the stored program in the session's cache; every
-  DIVE_CACHE_REFRESH-th use dives again so the estimate follows the data.
-  Thread-local: a stale entry of a freed LEX is at worst a poor estimate.
+  reusing the previous one is safe. The key identifies the statement and
+  the table by ids that are not reused (LEX::dive_cache_id and
+  TABLE_SHARE::table_map_id), not by addresses alone: a freed LEX or share
+  is often followed by a new one at the same address, which would then get
+  the old entry's estimate. The share address stays in the key because
+  temporary table shares take the query id as table_map_id. A LEX lives as long
+  as the stored program in the session's cache; every DIVE_CACHE_REFRESH-th use
+  dives again so the estimate follows the data. Thread-local, so with the thread
+  pool it holds the entries of all sessions served by the thread.
 */
 struct Dive_cache_key {
-  const void *stmt;
+  uint64_t stmt;
+  ulonglong table;
   const TABLE_SHARE *share;
   uint keyno;
   uint range_no;
   bool operator==(const Dive_cache_key &o) const {
-    return stmt == o.stmt && share == o.share && keyno == o.keyno &&
-           range_no == o.range_no;
+    return stmt == o.stmt && table == o.table && share == o.share &&
+           keyno == o.keyno && range_no == o.range_no;
   }
 };
 struct Dive_cache_hash {
   size_t operator()(const Dive_cache_key &k) const {
-    return std::hash<const void *>()(k.stmt) * 31 +
-           std::hash<const void *>()(k.share) * 7 + k.keyno * 131 + k.range_no;
+    return std::hash<uint64_t>()(k.stmt) * 31 +
+           std::hash<ulonglong>()(k.table) * 7 + k.keyno * 131 + k.range_no;
   }
 };
 struct Dive_cache_entry {
@@ -6746,6 +6752,8 @@ struct Dive_cache_entry {
 };
 constexpr uint DIVE_CACHE_REFRESH = 64;
 constexpr size_t DIVE_CACHE_MAX_ENTRIES = 4096;
+/** Last LEX::dive_cache_id handed out */
+std::atomic<uint64_t> dive_cache_last_id{0};
 thread_local std::unordered_map<Dive_cache_key, Dive_cache_entry,
                                 Dive_cache_hash>
     dive_cache;
@@ -6854,7 +6862,13 @@ ha_rows handler::multi_range_read_info_const(uint keyno, RANGE_SEQ_IF *seq,
       if (table->pos_in_table_list->is_derived_unfinished_materialization()) {
         rows = HA_POS_ERROR;
       } else if (thd != nullptr && thd->sp_runtime_ctx != nullptr) {
-        const Dive_cache_key key{thd->lex, table->s, keyno, n_ranges};
+        LEX *lex = thd->lex;
+        if (lex->dive_cache_id == 0) {
+          lex->dive_cache_id =
+              dive_cache_last_id.fetch_add(1, std::memory_order_relaxed) + 1;
+        }
+        const Dive_cache_key key{lex->dive_cache_id, table->s->table_map_id,
+                                 table->s, keyno, n_ranges};
         auto it = dive_cache.find(key);
         if (it != dive_cache.end() &&
             ++it->second.uses % DIVE_CACHE_REFRESH != 0) {
