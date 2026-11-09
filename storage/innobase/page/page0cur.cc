@@ -486,18 +486,18 @@ void page_cur_search_with_match(const buf_block_t *block,
   index at fixed positions (rec_cache_t::n_int_key_fields), decode them once
   and compare the records without their offsets, as
   cmp_dtuple_rec_with_match_low() compares such fields. */
-  const ulint n_cmp = dtuple_get_n_fields_cmp(tuple);
+  const size_t n_cmp = dtuple_get_n_fields_cmp(tuple);
   const uint8_t *const int_offs = index->rec_cache.int_key_offs;
   uint64_t int_key[REC_INT_KEY_MAX_FIELDS]{};
   bool int_search = n_cmp > 0 && n_cmp <= index->rec_cache.n_int_key_fields &&
                     !(dtuple_get_info_bits(tuple) & REC_INFO_MIN_REC_FLAG) &&
                     low_matched_fields <= n_cmp && up_matched_fields <= n_cmp;
 
-  for (ulint i = 0; int_search && i < n_cmp; ++i) {
+  for (size_t i = 0; int_search && i < n_cmp; ++i) {
     const dfield_t *field = dtuple_get_nth_field(tuple, i);
-    const ulint len = dfield_get_len(field);
+    const uint32_t len = dfield_get_len(field);
 
-    if (len != ulint{int_offs[i + 1]} - int_offs[i] ||
+    if (len != uint32_t{int_offs[i + 1]} - int_offs[i] ||
         dfield_get_type(field)->mtype != DATA_INT) {
       int_search = false;
       break;
@@ -515,7 +515,7 @@ void page_cur_search_with_match(const buf_block_t *block,
       return 1;
     }
 
-    for (ulint i = *matched_fields; i < n_cmp; ++i) {
+    for (size_t i = *matched_fields; i < n_cmp; ++i) {
       const byte *const field = rec + int_offs[i];
       const uint64_t value = int_offs[i + 1] - int_offs[i] == 4
                                  ? mach_read_from_4(field)
