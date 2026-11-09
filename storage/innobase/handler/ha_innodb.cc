@@ -9636,7 +9636,7 @@ bool ha_innobase::template_key_matches(bool whole_row, bool fetch_all_in_key,
   const dict_index_t *index = whole_row ? clust_index : m_prebuilt->index;
 
   if (index != clust_index && m_prebuilt->need_to_access_clustered) {
-    for (ulint i = 0; i < m_prebuilt->n_template; i++) {
+    for (size_t i = 0; i < m_prebuilt->n_template; i++) {
       mysql_row_templ_t *templ = &m_prebuilt->mysql_template[i];
 
       templ->rec_field_no = templ->clust_rec_field_no;
