@@ -712,7 +712,7 @@ struct row_prebuilt_t {
   const dict_index_t *tuple_types_index;
 
   /** index->n_fields at the time tuple_types_index was recorded. */
-  ulint tuple_types_n_fields;
+  uint32_t tuple_types_n_fields;
 
   /** Set to true in row_search_mvcc when a row matching exactly the length and
   value of stop_tuple was found, so that the next iteration of row_search_mvcc
