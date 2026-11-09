@@ -10473,6 +10473,11 @@ bool fill_record(THD *thd, TABLE *table, Field **ptr,
       set_field_to_null_with_conversions()). So evaluation of this flag can't
       be moved outside of fill_record(), to be done once per statement.
     */
+    /*
+      An integer into an integer column is what Item::save_in_field_inner()
+      does, without the virtual call. The value is evaluated once: a NULL
+      is stored as save_in_field_inner() stores it, not evaluated again.
+    */
     type_conversion_status store_rc;
     if (value->result_type() == INT_RESULT &&
         field->result_type() == INT_RESULT) {
@@ -10484,7 +10489,7 @@ bool fill_record(THD *thd, TABLE *table, Field **ptr,
         if (store_rc == TYPE_OK && thd->is_error())
           store_rc = TYPE_ERR_BAD_VALUE;
       } else {
-        store_rc = value->save_in_field(field, false);
+        store_rc = set_field_to_null_with_conversions(field, false);
       }
     } else {
       store_rc = value->save_in_field(field, false);

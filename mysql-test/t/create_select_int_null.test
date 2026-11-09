@@ -1,0 +1,36 @@
+--echo #
+--echo # CREATE TABLE ... SELECT stores the selected values with fill_record().
+--echo # An integer value stored into an integer column is evaluated once,
+--echo # also when it is NULL. f() counts its calls and returns NULL on the
+--echo # first call, 7 on later ones.
+--echo #
+
+DELIMITER |;
+CREATE FUNCTION f() RETURNS INT NOT DETERMINISTIC
+BEGIN
+  SET @calls = @calls + 1;
+  RETURN IF(@calls = 1, NULL, 7);
+END|
+DELIMITER ;|
+
+SET @calls = 0;
+CREATE TABLE t1 SELECT f() AS c;
+SELECT c, @calls FROM t1;
+
+CREATE TABLE t_two (a INT PRIMARY KEY);
+INSERT INTO t_two VALUES (1), (2);
+SET @calls = 0;
+CREATE TABLE t2 SELECT a, f() AS c FROM t_two;
+SELECT a, c, @calls FROM t2 ORDER BY a;
+
+--echo # NOT NULL column: the NULL raises the error, or the warning with IGNORE
+SET @calls = 0;
+--error ER_BAD_NULL_ERROR
+CREATE TABLE t3 (c INT NOT NULL) SELECT f() AS c;
+SELECT @calls;
+SET @calls = 0;
+CREATE TABLE t3 (c INT NOT NULL) IGNORE SELECT f() AS c;
+SELECT c, @calls FROM t3;
+
+DROP TABLE t1, t2, t3, t_two;
+DROP FUNCTION f;

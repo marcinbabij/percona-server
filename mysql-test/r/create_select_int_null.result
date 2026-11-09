@@ -1,0 +1,40 @@
+#
+# CREATE TABLE ... SELECT stores the selected values with fill_record().
+# An integer value stored into an integer column is evaluated once,
+# also when it is NULL. f() counts its calls and returns NULL on the
+# first call, 7 on later ones.
+#
+CREATE FUNCTION f() RETURNS INT NOT DETERMINISTIC
+BEGIN
+SET @calls = @calls + 1;
+RETURN IF(@calls = 1, NULL, 7);
+END|
+SET @calls = 0;
+CREATE TABLE t1 SELECT f() AS c;
+SELECT c, @calls FROM t1;
+c	@calls
+NULL	1
+CREATE TABLE t_two (a INT PRIMARY KEY);
+INSERT INTO t_two VALUES (1), (2);
+SET @calls = 0;
+CREATE TABLE t2 SELECT a, f() AS c FROM t_two;
+SELECT a, c, @calls FROM t2 ORDER BY a;
+a	c	@calls
+1	NULL	2
+2	7	2
+# NOT NULL column: the NULL raises the error, or the warning with IGNORE
+SET @calls = 0;
+CREATE TABLE t3 (c INT NOT NULL) SELECT f() AS c;
+ERROR 23000: Column 'c' cannot be null
+SELECT @calls;
+@calls
+1
+SET @calls = 0;
+CREATE TABLE t3 (c INT NOT NULL) IGNORE SELECT f() AS c;
+Warnings:
+Warning	1048	Column 'c' cannot be null
+SELECT c, @calls FROM t3;
+c	@calls
+0	1
+DROP TABLE t1, t2, t3, t_two;
+DROP FUNCTION f;
