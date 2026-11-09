@@ -1,0 +1,68 @@
+#
+# UPDATE and DELETE of a stored program whose WHERE binds a unique key
+# column more than once. The values can contradict each other, so a
+# range found for one call is not a single point for every call. The
+# triggers keep the statements on the general path (the range
+# optimizer) also with the binary log closed.
+#
+CREATE TABLE t (a INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 0), (2, 0), (3, 0), (5, 0);
+CREATE TRIGGER t_bu BEFORE UPDATE ON t FOR EACH ROW SET @updated = OLD.a;
+CREATE TRIGGER t_bd BEFORE DELETE ON t FOR EACH ROW SET @deleted = OLD.a;
+CREATE PROCEDURE u_eq(x INT, y INT)
+BEGIN
+UPDATE t SET v = v + 1 WHERE a = x AND a = y;
+SELECT ROW_COUNT();
+END|
+CREATE PROCEDURE u_gt(x INT, y INT)
+BEGIN
+UPDATE t SET v = v + 10 WHERE a = x AND a > y;
+SELECT ROW_COUNT();
+END|
+CREATE PROCEDURE d_eq(x INT, y INT)
+BEGIN
+DELETE FROM t WHERE a = x AND a = y;
+SELECT ROW_COUNT();
+END|
+CALL u_eq(1, 1);
+ROW_COUNT()
+1
+CALL u_eq(1, 2);
+ROW_COUNT()
+0
+CALL u_eq(2, 1);
+ROW_COUNT()
+0
+CALL u_eq(1, 1);
+ROW_COUNT()
+1
+CALL u_gt(2, 0);
+ROW_COUNT()
+1
+CALL u_gt(2, 2);
+ROW_COUNT()
+0
+CALL u_gt(3, 5);
+ROW_COUNT()
+0
+CALL u_gt(2, 1);
+ROW_COUNT()
+1
+CALL d_eq(5, 5);
+ROW_COUNT()
+1
+CALL d_eq(1, 2);
+ROW_COUNT()
+0
+CALL d_eq(3, 2);
+ROW_COUNT()
+0
+SELECT * FROM t ORDER BY a;
+a	v
+1	2
+2	20
+3	0
+DROP PROCEDURE u_eq;
+DROP PROCEDURE u_gt;
+DROP PROCEDURE d_eq;
+DROP TABLE t;

@@ -833,7 +833,9 @@ constexpr size_t UNIQUE_POINT_PLAN_MAX_ENTRIES = 1024;
   Plans by statement (its LEX, which lives as long as the stored program in
   the session's cache) and table. Thread-local: an entry of a freed LEX is
   at worst used for another statement of the same table, and only when its
-  condition binds the same unique index, so the plan is right for it too.
+  condition binds every part of the same unique index with one equality and
+  uses those columns nowhere else, and it has no optimizer hints for the
+  table, so the plan is the single point the range optimizer finds for it.
 */
 thread_local std::unordered_map<Unique_point_plan_key, Unique_point_plan,
                                 Unique_point_plan_key_hash>
@@ -841,7 +843,10 @@ thread_local std::unordered_map<Unique_point_plan_key, Unique_point_plan,
 
 /**
   Finds the value that a conjunct of the condition binds a field to with an
-  equality, if it is an integer value the range optimizer uses as is.
+  equality, if it is an integer value the range optimizer uses as is and no
+  other conjunct uses the field. Another equality or a range on the field
+  (a = x AND a = y, a = x AND a > y) makes the range empty for some values,
+  so a single point found for one execution is not one for the next.
 
   @param cond   condition of the statement
   @param field  field of a key part
@@ -870,10 +875,17 @@ Item *bound_int_value(Item *cond, const Field *field) {
   if (cond->type() == Item::COND_ITEM) {
     if (down_cast<Item_cond *>(cond)->functype() != Item_func::COND_AND_FUNC)
       return nullptr;
+    Item *bound = nullptr;
     for (Item &item : *down_cast<Item_cond *>(cond)->argument_list()) {
-      if (Item *value = from_eq(&item)) return value;
+      if (Item *value = from_eq(&item)) {
+        if (bound != nullptr) return nullptr;
+        bound = value;
+      } else if (item.walk(&Item::find_field_processor, enum_walk::PREFIX,
+                           pointer_cast<uchar *>(const_cast<Field *>(field)))) {
+        return nullptr;
+      }
     }
-    return nullptr;
+    return bound;
   }
   return from_eq(cond);
 }
@@ -1049,7 +1061,9 @@ int test_quick_select_sp(THD *thd, MEM_ROOT *return_mem_root,
   if (thd->sp_runtime_ctx == nullptr || cond == nullptr ||
       limit != HA_POS_ERROR || has_order_by || thd->lex->is_explain() ||
       thd->opt_trace.is_started() || table->part_info != nullptr ||
-      (table->file->ha_table_flags() & HA_NO_INDEX_ACCESS) != 0)
+      (table->file->ha_table_flags() & HA_NO_INDEX_ACCESS) != 0 ||
+      table->pos_in_table_list == nullptr ||
+      table->pos_in_table_list->opt_hints_table != nullptr)
     return full_analysis();
 
   const Unique_point_plan_key key{thd->lex, table->s};

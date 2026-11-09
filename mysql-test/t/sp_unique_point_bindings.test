@@ -1,0 +1,48 @@
+--echo #
+--echo # UPDATE and DELETE of a stored program whose WHERE binds a unique key
+--echo # column more than once. The values can contradict each other, so a
+--echo # range found for one call is not a single point for every call. The
+--echo # triggers keep the statements on the general path (the range
+--echo # optimizer) also with the binary log closed.
+--echo #
+
+CREATE TABLE t (a INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 0), (2, 0), (3, 0), (5, 0);
+CREATE TRIGGER t_bu BEFORE UPDATE ON t FOR EACH ROW SET @updated = OLD.a;
+CREATE TRIGGER t_bd BEFORE DELETE ON t FOR EACH ROW SET @deleted = OLD.a;
+
+DELIMITER |;
+CREATE PROCEDURE u_eq(x INT, y INT)
+BEGIN
+  UPDATE t SET v = v + 1 WHERE a = x AND a = y;
+  SELECT ROW_COUNT();
+END|
+CREATE PROCEDURE u_gt(x INT, y INT)
+BEGIN
+  UPDATE t SET v = v + 10 WHERE a = x AND a > y;
+  SELECT ROW_COUNT();
+END|
+CREATE PROCEDURE d_eq(x INT, y INT)
+BEGIN
+  DELETE FROM t WHERE a = x AND a = y;
+  SELECT ROW_COUNT();
+END|
+DELIMITER ;|
+
+CALL u_eq(1, 1);
+CALL u_eq(1, 2);
+CALL u_eq(2, 1);
+CALL u_eq(1, 1);
+CALL u_gt(2, 0);
+CALL u_gt(2, 2);
+CALL u_gt(3, 5);
+CALL u_gt(2, 1);
+CALL d_eq(5, 5);
+CALL d_eq(1, 2);
+CALL d_eq(3, 2);
+SELECT * FROM t ORDER BY a;
+
+DROP PROCEDURE u_eq;
+DROP PROCEDURE u_gt;
+DROP PROCEDURE d_eq;
+DROP TABLE t;
