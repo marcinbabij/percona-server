@@ -1,0 +1,65 @@
+--echo #
+--echo # UPDATE of a stored program by an integer primary key or key prefix
+--echo # (-master.opt: --skip-log-bin, so the direct read is possible) uses
+--echo # the key only where the index hints allow it: safe-update mode
+--echo # rejects the statement when they leave no index.
+--echo #
+
+CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, v INT NOT NULL,
+                PRIMARY KEY (a, b)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 1, 0), (1, 2, 0), (2, 1, 0);
+
+DELIMITER |;
+CREATE PROCEDURE u_plain(x INT, y INT)
+  UPDATE t SET v = v + 1 WHERE a = x AND b = y|
+CREATE PROCEDURE u_plain_prefix(x INT)
+  UPDATE t SET v = v + 1 WHERE a = x|
+CREATE PROCEDURE u_ignore(x INT, y INT)
+  UPDATE t IGNORE INDEX (PRIMARY) SET v = v + 1 WHERE a = x AND b = y|
+CREATE PROCEDURE u_ignore_prefix(x INT)
+  UPDATE t IGNORE INDEX (PRIMARY) SET v = v + 1 WHERE a = x|
+CREATE PROCEDURE u_use_none(x INT)
+  UPDATE t USE INDEX () SET v = v + 1 WHERE a = x|
+CREATE PROCEDURE u_no_index(x INT)
+  UPDATE /*+ NO_INDEX(t PRIMARY) */ t SET v = v + 1 WHERE a = x|
+CREATE PROCEDURE u_no_range(x INT, y INT)
+  UPDATE /*+ NO_RANGE_OPTIMIZATION(t PRIMARY) */ t SET v = v + 1
+  WHERE a = x AND b = y|
+DELIMITER ;|
+
+SET sql_safe_updates = 1;
+--error ER_UPDATE_WITHOUT_KEY_IN_SAFE_MODE
+CALL u_ignore(1, 1);
+--error ER_UPDATE_WITHOUT_KEY_IN_SAFE_MODE
+CALL u_ignore_prefix(1);
+--error ER_UPDATE_WITHOUT_KEY_IN_SAFE_MODE
+CALL u_use_none(1);
+--error ER_UPDATE_WITHOUT_KEY_IN_SAFE_MODE
+CALL u_no_index(1);
+--error ER_UPDATE_WITHOUT_KEY_IN_SAFE_MODE
+CALL u_no_range(1, 1);
+SELECT * FROM t ORDER BY a, b;
+CALL u_plain(1, 1);
+CALL u_plain_prefix(2);
+SELECT * FROM t ORDER BY a, b;
+SET sql_safe_updates = DEFAULT;
+
+--echo # Without safe updates the hinted statements read the rows by a scan.
+FLUSH STATUS;
+CALL u_ignore(1, 2);
+SHOW SESSION STATUS WHERE Variable_name IN
+  ('Handler_read_key', 'Handler_read_rnd_next', 'Handler_update');
+FLUSH STATUS;
+CALL u_no_index(2);
+SHOW SESSION STATUS WHERE Variable_name IN
+  ('Handler_read_key', 'Handler_read_rnd_next', 'Handler_update');
+SELECT * FROM t ORDER BY a, b;
+
+DROP PROCEDURE u_plain;
+DROP PROCEDURE u_plain_prefix;
+DROP PROCEDURE u_ignore;
+DROP PROCEDURE u_ignore_prefix;
+DROP PROCEDURE u_use_none;
+DROP PROCEDURE u_no_index;
+DROP PROCEDURE u_no_range;
+DROP TABLE t;

@@ -734,10 +734,14 @@ bool Sql_cmd_update::update_single_table(THD *thd) {
     /*
       One InnoDB row located by its integer primary key. The binary log
       keeps the general path: row events are produced from that scan.
+      Index and optimizer hints keep it too: they can exclude the primary
+      key, and safe-update mode then rejects the scan the range optimizer
+      leaves.
     */
     if (!using_limit && table->part_info == nullptr && !lex->is_ignore() &&
         !table_list->is_view() && !table_list->is_json_duality_view() &&
-        !mysql_bin_log.is_open() &&
+        table_list->index_hints == nullptr &&
+        table_list->opt_hints_table == nullptr && !mysql_bin_log.is_open() &&
         table->file->ht->db_type == DB_TYPE_INNODB &&
         !(table->triggers && table->triggers->has_update_triggers())) {
       const int point = update_integer_primary_key(
