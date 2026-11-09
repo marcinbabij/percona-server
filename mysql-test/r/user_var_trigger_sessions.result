@@ -1,0 +1,38 @@
+#
+# A trigger kept in the table cache runs in the sessions that open the
+# table after it. Its user-variable reads and assignments must use the
+# variables of the session that runs it, also with the binary log
+# closed (-master.opt: --skip-log-bin, and one table cache instance so
+# that every session gets the same TABLE and trigger).
+#
+CREATE TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, conn INT, x INT);
+CREATE TRIGGER t_bi BEFORE INSERT ON t FOR EACH ROW
+BEGIN
+SET NEW.x = @x;
+SET @last = NEW.conn;
+END|
+# Two sessions that both stay connected.
+SET @x = 1;
+INSERT INTO t (conn) VALUES (1);
+SELECT @last;
+@last
+1
+SET @x = 2;
+INSERT INTO t (conn) VALUES (2);
+SELECT @last;
+@last
+2
+INSERT INTO t (conn) VALUES (1);
+SELECT @x, @last;
+@x	@last
+1	1
+SELECT conn, x FROM t ORDER BY id;
+conn	x
+1	1
+2	2
+1	1
+# Sessions that end before the next one starts.
+SELECT COUNT(*) AS `rows`, SUM(x IS NULL OR x <> conn) AS wrong_x FROM t;
+rows	wrong_x
+41	0
+DROP TABLE t;

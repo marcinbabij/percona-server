@@ -6345,22 +6345,11 @@ void Item_func_set_user_var::cleanup() {
     that later happens, the other THD will use the same Item_func_set_user_var
     but shouldn't try to access the previous THD's entry. So we clear it here,
     and set it again later in Item_func_set_user_var::update().
-
-    With the binary log closed the entry stays. set_entry() accepts it only
-    for the session that resolved it, and only until that session clears its
-    user variables.
   */
-  if (mysql_bin_log.is_open()) {
-    entry = nullptr;
-    m_entry_thd = nullptr;
-  }
+  entry = nullptr;
 }
 
 bool Item_func_set_user_var::set_entry(THD *thd, bool create_if_not_exists) {
-  if (entry != nullptr &&
-      (m_entry_thd != thd || m_entry_epoch != thd->m_user_var_epoch)) {
-    entry = nullptr;
-  }
   if (entry == nullptr) {
     const CHARSET_INFO *cs =
         create_if_not_exists
@@ -6371,8 +6360,6 @@ bool Item_func_set_user_var::set_entry(THD *thd, bool create_if_not_exists) {
 
     entry = get_variable_cached(thd, name, cs);
     if (entry == nullptr) return true;
-    m_entry_thd = thd;
-    m_entry_epoch = thd->m_user_var_epoch;
   }
 
   // Ensure this user variable is owned by the current session
@@ -6393,7 +6380,7 @@ bool Item_func_set_user_var::fix_fields(THD *thd, Item **ref) {
 
   // This is probably only to get an early validity check on user variable name
   if (set_entry(thd, true)) return true;
-  if (!m_keep_entry_after_fix && mysql_bin_log.is_open()) entry = nullptr;
+  if (!m_keep_entry_after_fix) entry = nullptr;
 
   null_item = (args[0]->type() == NULL_ITEM);
 
@@ -6796,7 +6783,7 @@ bool Item_func_set_user_var::update() {
   DBUG_TRACE;
 
   // Ensure that a user variable object is bound for each execution.
-  if (set_entry(current_thd, true)) return true;
+  if (entry == nullptr && set_entry(current_thd, true)) return true;
 
   bool res = false;
 
@@ -7224,21 +7211,6 @@ static int get_var_with_binlog(THD *thd, enum_sql_command sql_command,
 bool Item_func_get_user_var::resolve_type(THD *thd) {
   set_nullable(true);
 
-  /* The binary log is closed and this session already resolved the same
-  variable. The entry object is stable until the session clears user
-  variables; a type change falls through and resolves again. */
-  if (!mysql_bin_log.is_open() && m_resolved_thd == thd &&
-      m_resolved_epoch == thd->m_user_var_epoch && var_entry != nullptr &&
-      m_cached_result_type == var_entry->type() &&
-      collation.collation == var_entry->collation.collation &&
-      (m_cached_result_type != INT_RESULT ||
-       unsigned_flag == var_entry->unsigned_flag)) {
-    used_tables_cache = thd->lex->locate_var_assignment(name) ? RAND_TABLE_BIT
-                                                              : INNER_TABLE_BIT;
-    collation.set(DERIVATION_IMPLICIT);
-    return false;
-  }
-
   /*
     @todo WL#6570 change has effects:
     - bad: in packet.test (see comment there), ps_<n><engine>.test
@@ -7291,20 +7263,11 @@ bool Item_func_get_user_var::resolve_type(THD *thd) {
     Refresh the variable entry during execution with proper binlogging.
     A regular statement is executed right after this, by the same session;
     if it does not log the variable (see get_var_with_binlog()), the entry
-    found here can be used. cleanup() drops it when the binary log is open.
-    When the log is closed the entry stays for this session's epoch.
+    found here can be used. cleanup() clears it at the end of the statement.
   */
-  const bool log_on = mysql_bin_log.is_open() && thd->variables.sql_log_bin;
-  if (log_on && (!thd->stmt_arena->is_regular() ||
-                 is_update_query(thd->lex->sql_command) || thd->in_sub_stmt)) {
-    /* Execution must call get_var_with_binlog() so the value is logged. */
+  if (!thd->stmt_arena->is_regular() ||
+      is_update_query(thd->lex->sql_command) || thd->in_sub_stmt) {
     var_entry = nullptr;
-    m_resolved_thd = nullptr;
-  } else if (var_entry != nullptr) {
-    m_resolved_thd = thd;
-    m_resolved_epoch = thd->m_user_var_epoch;
-  } else {
-    m_resolved_thd = nullptr;
   }
 
   return false;
@@ -7398,13 +7361,9 @@ void Item_func_get_user_var::cleanup() {
   Item_func::cleanup();
   /*
     Ensure that a valid user variable object is rebound on next execution. See
-    comment in Item_func_set_user_var::cleanup(). With the binary log closed
-    the resolved entry stays; resolve_type() checks the session epoch.
+    comment in Item_func_set_user_var::cleanup().
   */
-  if (mysql_bin_log.is_open()) {
-    var_entry = nullptr;
-    m_resolved_thd = nullptr;
-  }
+  var_entry = nullptr;
 }
 
 enum Item_result Item_func_get_user_var::result_type() const {

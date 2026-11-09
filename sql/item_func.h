@@ -3382,9 +3382,6 @@ class Item_func_set_user_var : public Item_var_func {
   /// Keep the entry looked up by fix_fields() for update(), see
   /// keep_entry_after_fix().
   bool m_keep_entry_after_fix{false};
-  /// Session that resolved `entry`, valid only at `m_entry_epoch`.
-  THD *m_entry_thd{nullptr};
-  uint64_t m_entry_epoch{0};
   union {
     longlong vint;
     double vreal;
@@ -3406,8 +3403,6 @@ class Item_func_set_user_var : public Item_var_func {
         value(item->value),
         decimal_buff(item->decimal_buff),
         null_item(item->null_item),
-        m_entry_thd(item->m_entry_thd),
-        m_entry_epoch(item->m_entry_epoch),
         save_result(item->save_result),
         name(item->name) {}
   enum Functype functype() const override { return SUSERVAR_FUNC; }
@@ -3458,11 +3453,8 @@ class Item_func_set_user_var : public Item_var_func {
 
 class Item_func_get_user_var : public Item_var_func,
                                private Settable_routine_parameter {
-  user_var_entry *var_entry{nullptr};
+  user_var_entry *var_entry;
   Item_result m_cached_result_type;
-  /// Session that resolved `var_entry`, valid only at `m_resolved_epoch`.
-  THD *m_resolved_thd{nullptr};
-  uint64_t m_resolved_epoch{0};
 
  public:
   Name_string name;  // keep it public
