@@ -5794,7 +5794,9 @@ bool lock_table_names(THD *thd, Table_ref *tables_start, Table_ref *tables_end,
                        [table](const Table_ref *t) {
                          return schema_key_equal()(t, table);
                        })) {
-        schema_set.push_back(table);
+        /* Past the preallocated entries the array allocates; a schema
+        missing from it would get no IX lock. */
+        if (schema_set.push_back(table)) return true;
       }
       need_global_read_lock_protection = true;
     }
