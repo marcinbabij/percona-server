@@ -2981,17 +2981,22 @@ bool sp_eval_expr(THD *thd, bool standalone, Field *result_field,
     Integer assignments are the common stored-program SET and SELECT INTO.
     val_int() plus Field::store() is what Item_int::save_in_field_inner()
     does, without the virtual call and the general conversion switch.
-    NULL still goes through save_in_field() so a NOT NULL target raises
-    the same constraint error.
+    The expression is evaluated once: a NULL is stored as
+    Item::save_in_field_inner() stores it, and a NOT NULL target raises
+    the same constraint error. Evaluating again through save_in_field()
+    would run the side effects of the expression twice and could store
+    another value.
   */
   if (expr_item->result_type() == INT_RESULT &&
       result_field->result_type() == INT_RESULT) {
     const longlong nr = expr_item->val_int();
-    if (!thd->is_error() && !expr_item->null_value) {
-      result_field->set_notnull();
-      result_field->store(nr, expr_item->unsigned_flag);
-    } else if (!thd->is_error()) {
-      expr_item->save_in_field(result_field, false);
+    if (!thd->is_error()) {
+      if (expr_item->null_value) {
+        set_field_to_null_with_conversions(result_field, false);
+      } else {
+        result_field->set_notnull();
+        result_field->store(nr, expr_item->unsigned_flag);
+      }
     }
   } else {
     expr_item->save_in_field(result_field, false);

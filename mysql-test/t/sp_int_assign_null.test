@@ -1,0 +1,53 @@
+--echo #
+--echo # An integer value stored into an integer variable of a stored program
+--echo # is evaluated once, also when it is NULL. f() counts its calls and
+--echo # returns NULL on the first call, 7 on later ones.
+--echo #
+
+DELIMITER |;
+CREATE FUNCTION f() RETURNS INT NOT DETERMINISTIC
+BEGIN
+  SET @calls = @calls + 1;
+  RETURN IF(@calls = 1, NULL, 7);
+END|
+CREATE PROCEDURE p_set()
+BEGIN
+  DECLARE v INT DEFAULT -1;
+  SET v = f();
+  SELECT v, @calls;
+END|
+CREATE PROCEDURE p_into()
+BEGIN
+  DECLARE v INT DEFAULT -1;
+  SELECT f() INTO v;
+  SELECT v, @calls;
+END|
+CREATE PROCEDURE p_default()
+BEGIN
+  DECLARE v INT DEFAULT f();
+  SELECT v, @calls;
+END|
+CREATE PROCEDURE p_not_null()
+BEGIN
+  DECLARE v INT DEFAULT -1;
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION SELECT 'error' AS e, v, @calls;
+  SET v = IFNULL(f(), 0);
+  SELECT v, @calls;
+END|
+DELIMITER ;|
+
+--echo # Stored program variables
+SET @calls = 0;
+CALL p_set();
+SET @calls = 0;
+CALL p_into();
+SET @calls = 0;
+CALL p_default();
+SET @calls = 0;
+CALL p_not_null();
+
+DROP PROCEDURE p_set;
+DROP PROCEDURE p_into;
+DROP PROCEDURE p_default;
+DROP PROCEDURE p_not_null;
+DROP FUNCTION f;
