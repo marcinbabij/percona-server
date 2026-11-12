@@ -42,7 +42,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "univ.i"
 
-#include <bit>
+#include <algorithm>
 #include <cstdio>
 #include <new>
 #include <string>
@@ -67,9 +67,20 @@ Rw_lock_holders &Rw_lock_holders::instance() {
   return holders;
 }
 
-void Rw_lock_holders::Thread_table::grow() {
+void Rw_lock_holders::Thread_table::make_room() {
+  const auto hole = [](const Slot &slot) { return slot.lock == nullptr; };
+  const size_t holes = std::count_if(slots, slots + cap, hole);
+
+  // Avoid frequent compaction unless the stack has reached its hard limit.
+  if (holes >= cap / 4 || (cap == k_max_cap && holes != 0)) {
+    std::lock_guard<std::mutex> guard(Rw_lock_holders::instance().m_mutex);
+    Slot *end = std::remove_if(slots, slots + cap, hole);
+    std::fill(end, slots + cap, Slot{});
+    top = static_cast<size_t>(end - slots);
+    return;
+  }
+
   if (cap >= k_max_cap) {
-    /* Occupancy is already at the 50% ceiling of the largest table. */
     ut_error;
   }
   const size_t new_cap = cap << 1;
@@ -77,32 +88,9 @@ void Rw_lock_holders::Thread_table::grow() {
   if (fresh == nullptr) {
     ut_error;
   }
+  std::remove_copy_if(slots, slots + cap, fresh, hole);
 
-  const int shift = 64 - std::bit_width(new_cap - 1);
-  for (size_t i = 0; i < cap; ++i) {
-    Slot &src = slots[i];
-    if (src.lock == nullptr) {
-      continue;
-    }
-    const auto x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src.lock));
-    const size_t h = static_cast<size_t>((x * k_mix) >> shift);
-    bool placed = false;
-    for (size_t n = 0; n < new_cap; ++n) {
-      Slot &dst = fresh[(h + n) & (new_cap - 1)];
-      if (dst.lock != nullptr) {
-        continue;
-      }
-      dst = src;
-      placed = true;
-      break;
-    }
-    if (!placed) {
-      delete[] fresh;
-      ut_error;
-    }
-  }
-
-  /* Publish under m_mutex so a deadlock scan walks either the old table or
+  /* Publish under m_mutex so a deadlock scan walks either the old array or
   the new one, never a freed one. The scan holds m_mutex for the whole walk. */
   Slot *old = nullptr;
   {
@@ -110,6 +98,7 @@ void Rw_lock_holders::Thread_table::grow() {
     old = heap;
     heap = fresh;
     slots = fresh;
+    top = cap - holes;
     cap = new_cap;
   }
   delete[] old;
