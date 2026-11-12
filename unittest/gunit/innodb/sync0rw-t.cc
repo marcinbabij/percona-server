@@ -320,4 +320,75 @@ TEST(sync0rw, three_s_latchers_deadlock) {
   EXPECT_EQ(0, WEXITSTATUS(status));
 }
 
+/** One thread S-latches more locks than its inline holder stack holds and
+releases old ones out of order, so the stack gets holes below its top, then
+compacts them and later grows. Every S holder must stay visible, and only
+those. */
+TEST(sync0rw, holder_stack_holes_compact_grow) {
+  os_event_global_init();
+  sync_check_init(16);
+
+  constexpr size_t cap = Rw_lock_holders::k_min_cap;
+  constexpr size_t n_locks = 4 * cap;
+  std::vector<rw_lock_t *> locks(n_locks);
+  for (auto &lock : locks) {
+    lock = static_cast<rw_lock_t *>(malloc(sizeof(rw_lock_t)));
+    rw_lock_create(PSI_NOT_INSTRUMENTED, lock, LATCH_ID_BUF_BLOCK_LOCK);
+  }
+  std::vector<bool> held(n_locks, false);
+  const auto s_lock = [&](size_t i) {
+    rw_lock_s_lock(locks[i], UT_LOCATION_HERE);
+    held[i] = true;
+  };
+  const auto s_unlock = [&](size_t i) {
+    rw_lock_s_unlock(locks[i]);
+    held[i] = false;
+  };
+  const auto check = [&](const char *step) {
+    for (size_t i = 0; i < n_locks; ++i) {
+      EXPECT_EQ(held[i] ? 1u : 0u,
+                Rw_lock_holders::instance().s_count(locks[i]))
+          << step << ", lock " << i;
+    }
+  };
+
+  /* Three quarters of the stack, then the oldest released, all but the
+  last 8: holes below the top. */
+  for (size_t i = 0; i < cap * 3 / 4; ++i) s_lock(i);
+  for (size_t i = 0; i < cap * 3 / 4 - 8; ++i) s_unlock(i);
+  check("holes");
+  /* Up to the capacity and one more: the holes are compacted. */
+  for (size_t i = cap * 3 / 4; i <= cap; ++i) s_lock(i);
+  check("compacted");
+  /* No holes left: the stack grows. */
+  for (size_t i = cap + 1; i < n_locks; ++i) s_lock(i);
+  check("grown");
+  /* Every third from the top, then the rest from the bottom. */
+  for (size_t i = n_locks; i-- > 0;) {
+    if (i % 3 == 0 && held[i]) s_unlock(i);
+  }
+  check("every third released");
+  for (size_t i = 0; i < n_locks; ++i) {
+    if (held[i]) s_unlock(i);
+  }
+  check("all released");
+
+  const char *file = nullptr;
+  uint16_t line = 0;
+  rw_lock_x_lock(locks[0], UT_LOCATION_HERE);
+  EXPECT_TRUE(Rw_lock_holders::instance().writer_location(locks[0], &file,
+                                                          &line));
+  EXPECT_EQ(0u, Rw_lock_holders::instance().s_count(locks[0]));
+  rw_lock_x_unlock(locks[0]);
+  EXPECT_FALSE(Rw_lock_holders::instance().writer_location(locks[0], &file,
+                                                           &line));
+
+  for (auto lock : locks) {
+    rw_lock_free(lock);
+    free(lock);
+  }
+  sync_check_close();
+  os_event_global_destroy();
+}
+
 }  // namespace innodb_sync0rw_unittest

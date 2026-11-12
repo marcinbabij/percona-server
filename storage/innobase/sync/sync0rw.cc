@@ -42,7 +42,6 @@ this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "univ.i"
 
-#include <bit>
 #include <cstdio>
 #include <new>
 #include <string>
@@ -67,9 +66,34 @@ Rw_lock_holders &Rw_lock_holders::instance() {
   return holders;
 }
 
-void Rw_lock_holders::Thread_table::grow() {
+void Rw_lock_holders::Thread_table::make_room() {
+  size_t used = 0;
+  for (size_t i = 0; i < cap; ++i) {
+    used += slots[i].lock != nullptr;
+  }
+
+  /* A quarter or more of holes: compact in place. Fewer: double, so that
+  compaction does not run again after a few more inserts. Entries keep their
+  order, so the most recent acquire stays on top. Moves are done under
+  m_mutex, so a deadlock scan never sees an entry twice or not at all. */
+  if (used <= cap - cap / 4) {
+    std::lock_guard<std::mutex> guard(Rw_lock_holders::instance().m_mutex);
+    size_t to = 0;
+    for (size_t from = 0; from < cap; ++from) {
+      if (slots[from].lock == nullptr) {
+        continue;
+      }
+      if (from != to) {
+        slots[to] = slots[from];
+        slots[from] = Slot{};
+      }
+      ++to;
+    }
+    top = to;
+    return;
+  }
+
   if (cap >= k_max_cap) {
-    /* Occupancy is already at the 50% ceiling of the largest table. */
     ut_error;
   }
   const size_t new_cap = cap << 1;
@@ -77,32 +101,14 @@ void Rw_lock_holders::Thread_table::grow() {
   if (fresh == nullptr) {
     ut_error;
   }
-
-  const int shift = 64 - std::bit_width(new_cap - 1);
-  for (size_t i = 0; i < cap; ++i) {
-    Slot &src = slots[i];
-    if (src.lock == nullptr) {
-      continue;
-    }
-    const auto x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src.lock));
-    const size_t h = static_cast<size_t>((x * k_mix) >> shift);
-    bool placed = false;
-    for (size_t n = 0; n < new_cap; ++n) {
-      Slot &dst = fresh[(h + n) & (new_cap - 1)];
-      if (dst.lock != nullptr) {
-        continue;
-      }
-      dst = src;
-      placed = true;
-      break;
-    }
-    if (!placed) {
-      delete[] fresh;
-      ut_error;
+  size_t to = 0;
+  for (size_t from = 0; from < cap; ++from) {
+    if (slots[from].lock != nullptr) {
+      fresh[to++] = slots[from];
     }
   }
 
-  /* Publish under m_mutex so a deadlock scan walks either the old table or
+  /* Publish under m_mutex so a deadlock scan walks either the old array or
   the new one, never a freed one. The scan holds m_mutex for the whole walk. */
   Slot *old = nullptr;
   {
@@ -111,6 +117,7 @@ void Rw_lock_holders::Thread_table::grow() {
     heap = fresh;
     slots = fresh;
     cap = new_cap;
+    top = to;
   }
   delete[] old;
 }
