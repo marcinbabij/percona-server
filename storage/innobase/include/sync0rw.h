@@ -42,7 +42,6 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #define sync0rw_h
 
 #include <atomic>
-#include <bit>
 #include <cstdint>
 #include <mutex>
 
@@ -785,27 +784,25 @@ static inline void rw_lock_x_unlock(rw_lock_t *L) {
   rw_lock_x_unlock_gen(L, 0);
 }
 
-/** Per-thread open-addressed table of rw-locks this thread holds, plus the
-registry of those tables. S and X/SX file and line live here. writer_thread
-stays on the lock for recursive X and ownership handoff. */
+/** Per-thread stack of rw-locks this thread holds, plus the registry of those
+stacks. S and X/SX file and line live here. writer_thread stays on the lock
+for recursive X and ownership handoff. */
 class Rw_lock_holders {
  public:
-  /** Initial open-addressed table. 512 slots hold 256 entries at 50% fill.
-  A thread that passes that grows by doubling, so the common case stays small
-  and a fat LOB mini-transaction gets a larger table instead of a long probe. */
-  static constexpr size_t k_min_cap = 512;
-  /** Hard stop so a leaked slot cannot grow without bound. 50% of this is
-  524288 simultaneous entries. */
+  /** Initial stack capacity. A thread that needs more grows it by doubling,
+  so the common case stays in one small inline array and a fat LOB
+  mini-transaction gets a larger one. */
+  static constexpr size_t k_min_cap = 64;
+  /** Hard stop so a leaked slot cannot grow without bound. */
   static constexpr size_t k_max_cap = 1 << 20;
-  static_assert((k_min_cap & (k_min_cap - 1)) == 0);
-  static_assert((k_max_cap & (k_max_cap - 1)) == 0);
-  static_assert(k_min_cap >= 2);
+  static_assert(k_min_cap >= 4);
+  static_assert(k_max_cap > k_min_cap);
 
   static Rw_lock_holders &instance();
 
   /** Record one acquire. pass != 0 is skipped: another thread may unlock.
-  Insert claims the first null bucket on the probe. A recursive acquire of the
-  same lock inserts another entry. */
+  The entry is pushed on top of the stack. A recursive acquire of the same
+  lock pushes another entry. */
   void note(rw_lock_t *lock, ulint pass, ut::Location location, uint8_t mode) {
     if (pass != 0) {
       return;
@@ -813,9 +810,7 @@ class Rw_lock_holders {
     mine().insert(lock, location, mode);
   }
 
-  /** Drop one matching entry. pass != 0 was not recorded. Walks the probe
-  including across nulls, because a deleted neighbor must not hide this lock.
-  Stops after one lap. */
+  /** Drop the most recent matching entry. pass != 0 was not recorded. */
   void drop(rw_lock_t *lock, ulint pass, uint8_t mode) {
     if (pass != 0) {
       return;
@@ -839,6 +834,16 @@ class Rw_lock_holders {
   Rw_lock_holders(const Rw_lock_holders &) = delete;
   Rw_lock_holders &operator=(const Rw_lock_holders &) = delete;
 
+  /** Latches are mostly released in the reverse order of their acquisition
+  (mini-transaction commit, latch coupling releases the parent right after
+  the child is latched), so the entries form a stack: an acquire writes the
+  slot at top, a release searches down from top and finds its entry within
+  the first one or two slots. Both touch only the cache lines at the top,
+  where a hash table touched a random line of a large table on every
+  operation. A release below top leaves a null hole; top shrinks over the
+  holes when the entries above them are released, and make_room() compacts
+  them if top reaches cap first. Entries move only in make_room(), under
+  m_mutex, so a deadlock scan sees every entry exactly once. */
   struct Thread_table {
     struct Slot {
       rw_lock_t *lock{};
@@ -849,11 +854,13 @@ class Rw_lock_holders {
 
     /** Used until the first grow. Not freed. */
     Slot inline_slots[k_min_cap]{};
-    /** Heap table after the first grow. Null while slots points at
+    /** Heap array after the first grow. Null while slots points at
     inline_slots. */
     Slot *heap{};
     Slot *slots{inline_slots};
     size_t cap{k_min_cap};
+    /** Slots at top and above are null. */
+    size_t top{};
     std::thread::id id{std::this_thread::get_id()};
     Thread_table *next{};
 
@@ -862,59 +869,39 @@ class Rw_lock_holders {
     Thread_table(const Thread_table &) = delete;
     Thread_table &operator=(const Thread_table &) = delete;
 
-    static constexpr uint64_t k_mix = 0xb5eb6fbadd39bf9bull;
-
-    [[nodiscard]] size_t bucket(const rw_lock_t *lock) const {
-      const int shift = 64 - std::bit_width(cap - 1);
-      const auto x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(lock));
-      return static_cast<size_t>((x * k_mix) >> shift);
-    }
-
-    /** Double the table and rehash. Keeps occupancy at or below 50%. */
-    void grow();
+    /** Called when top reached cap: compacts the holes when there are
+    enough of them, otherwise doubles the array. */
+    void make_room();
 
     void insert(rw_lock_t *lock, ut::Location location, uint8_t mode) {
-      /* 50% fill. Doubling then leaves the copied entries at 25%. */
-      if (n_used >= cap / 2) {
-        grow();
+      if (top == cap) {
+        make_room();
       }
-      const auto h = bucket(lock);
-      for (size_t n = 0; n < cap; ++n) {
-        auto &slot = slots[(h + n) & (cap - 1)];
-        if (slot.lock != nullptr) {
-          continue;
-        }
-        slot.lock = lock;
-        slot.file = location.filename;
-        slot.line = static_cast<uint16_t>(location.line);
-        slot.mode = mode;
-        ++n_used;
-        return;
-      }
-      /* Every current holder must be recorded. A missing slot hides it from
-      deadlock detection. */
-      ut_error;
+      auto &slot = slots[top];
+      slot.lock = lock;
+      slot.file = location.filename;
+      slot.line = static_cast<uint16_t>(location.line);
+      slot.mode = mode;
+      ++top;
     }
 
     void erase_one(rw_lock_t *lock, uint8_t mode) {
-      const auto h = bucket(lock);
-      for (size_t n = 0; n < cap; ++n) {
-        auto &slot = slots[(h + n) & (cap - 1)];
+      for (size_t i = top; i-- > 0;) {
+        auto &slot = slots[i];
         if (slot.lock != lock || slot.mode != mode) {
           continue;
         }
         slot.lock = nullptr;
-        if (n_used > 0) {
-          --n_used;
+        if (i + 1 == top) {
+          do {
+            --top;
+          } while (top > 0 && slots[top - 1].lock == nullptr);
         }
         return;
       }
       /* note() recorded this acquire. Unlock on this thread must find it. */
       ut_error;
     }
-
-    /** Slots occupied in this thread right now. */
-    size_t n_used{};
   };
 
   Thread_table &mine();
