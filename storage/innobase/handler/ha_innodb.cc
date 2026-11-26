@@ -176,6 +176,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "row0import.h"
 #include "row0ins.h"
 #include "row0mysql.h"
+#include "row0purge.h"
 #include "row0quiesce.h"
 #include "row0sel.h"
 #include "row0upd.h"
@@ -23456,6 +23457,14 @@ static MYSQL_SYSVAR_ULONG(
     "Desired maximum length of the purge queue (0 = no limit)", nullptr,
     nullptr, 0, 0, UINT32_MAX, 0);
 
+static MYSQL_SYSVAR_BOOL(
+    purge_keep_table_open, row_purge_keep_table_open, PLUGIN_VAR_OPCMDARG,
+    "A purge thread keeps the table of an undo record open (reference and "
+    "shared MDL) for the next record of the same table in its batch, instead "
+    "of opening and closing it under dict_sys->mutex for every record. "
+    "Benchmark knob.",
+    nullptr, nullptr, false);
+
 static MYSQL_SYSVAR_ULONG(max_purge_lag_delay, srv_max_purge_lag_delay,
                           PLUGIN_VAR_RQCMDARG,
                           "Maximum delay of user threads in micro-seconds",
@@ -24812,6 +24821,7 @@ static SYS_VAR *innobase_system_variables[] = {
     MYSQL_SYSVAR(flushing_avg_loops),
     MYSQL_SYSVAR(max_purge_lag),
     MYSQL_SYSVAR(max_purge_lag_delay),
+    MYSQL_SYSVAR(purge_keep_table_open),
     MYSQL_SYSVAR(old_blocks_pct),
     MYSQL_SYSVAR(old_blocks_time),
     MYSQL_SYSVAR(open_files),

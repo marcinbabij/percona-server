@@ -836,6 +836,20 @@ inline void row_purge_upd_exist_or_extern(const que_thr_t *thr [[maybe_unused]],
   row_purge_upd_exist_or_extern_func(IF_DEBUG(thr, ) node, undo_rec);
 }
 
+bool row_purge_keep_table_open = false;
+
+/** Closes the table that a purge node kept open for the next undo record
+(innodb_purge_keep_table_open), if any.
+@param[in,out]  node    purge node
+@param[in]      thd     purge thread */
+static void row_purge_close_cached_table(purge_node_t *node, THD *thd) {
+  if (node->cached_table != nullptr) {
+    dd_table_close(node->cached_table, thd, &node->cached_mdl, false);
+    node->cached_table = nullptr;
+    node->cached_mdl = nullptr;
+  }
+}
+
 /** Parses the row reference and other info in a modify undo log record.
  @param[in,out] node                    row undo node
  @param[in]     undo_rec                undo record to purge
@@ -873,6 +887,20 @@ static bool row_purge_parse_undo_rec(purge_node_t *node,
   ptr = trx_undo_update_rec_get_sys_cols(ptr, &trx_id, &roll_ptr, &info_bits);
   node->table = nullptr;
   node->trx_id = trx_id;
+
+  if (node->cached_table != nullptr) {
+    if (node->cached_table->id == table_id) {
+      /* The previous record was of the same table: take over its open
+      table and MDL (row_purge_record_func()) instead of opening it again
+      under dict_sys->mutex. */
+      node->table = node->cached_table;
+      node->mdl = node->cached_mdl;
+      node->cached_table = nullptr;
+      node->cached_mdl = nullptr;
+    } else {
+      row_purge_close_cached_table(node, thd);
+    }
+  }
 
   /* TODO: Remove all INNODB_DD_VC_SUPPORT, nest opening
   table should never happen again after new DD */
@@ -912,7 +940,7 @@ try_again:
         node->mdl = nullptr;
       }
     }
-  } else {
+  } else if (node->table == nullptr) {
     for (;;) {
       const auto no_mdl = nullptr;
       node->mdl = no_mdl;
@@ -1128,6 +1156,14 @@ try_again:
     if (dict_table_is_sdi(node->table->id)) {
       dd_table_close(node->table, thd, &node->mdl, false);
       node->table = nullptr;
+    } else if (row_purge_keep_table_open && !node->table->is_fts_aux()) {
+      /* Purge_groups_t gives a purge thread the records of a table in a
+      row: keep the table open for the next one. */
+      ut_ad(node->cached_table == nullptr);
+      node->cached_table = node->table;
+      node->cached_mdl = node->mdl;
+      node->table = nullptr;
+      node->mdl = nullptr;
     } else {
       bool is_aux = node->table->is_fts_aux();
       dd_table_close(node->table, thd, &node->mdl, false);
@@ -1201,6 +1237,8 @@ static void row_purge_end(que_thr_t *thr) {
   }
 
   node->done = true;
+  /* A shared MDL must not outlive the batch: DDL waits for it. */
+  row_purge_close_cached_table(node, current_thd);
 
   ut_a(thr->run_node != nullptr);
 

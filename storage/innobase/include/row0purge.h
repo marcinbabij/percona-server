@@ -90,6 +90,10 @@ struct Compare_page_free_tuple {
 
 /* Purge node structure */
 
+/** innodb_purge_keep_table_open: a purge thread keeps the table of an undo
+record open for the next record of its batch. Benchmark knob. */
+extern bool row_purge_keep_table_open;
+
 struct purge_node_t {
   /** Info required to purge a record */
   struct rec_t {
@@ -172,6 +176,13 @@ struct purge_node_t {
 
   /** Undo recs to purge */
   Recs *recs;
+
+  /** With innodb_purge_keep_table_open: the table of the previous record of
+  this batch, still open (reference and shared MDL held), and its MDL
+  ticket. row_purge_parse_undo_rec() takes it over for a record of the same
+  table; the batch end closes it. */
+  dict_table_t *cached_table;
+  MDL_ticket *cached_mdl;
 
   void init() { new (&m_lob_pages) LOB_free_set(); }
   void deinit() {
