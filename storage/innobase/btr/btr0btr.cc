@@ -4776,7 +4776,13 @@ static bool btr_can_merge_with_page(
 
   max_ins_size_reorg = page_get_max_insert_size_after_reorganize(mpage, n_recs);
 
-  if (data_size > max_ins_size_reorg) {
+  /* Keep the reserve for future growth free on the merged page. A merge
+  that fills it would be undone by the next insert into it: a split in
+  the middle leaves two halves at the default MERGE_THRESHOLD of 50%, so
+  one delete makes them merge again. Updates that move a key to the same
+  page (UPDATE k=k+1 on a secondary index built full by a sorted index
+  build) then split and merge a page every two rows. */
+  if (data_size + dict_index_get_space_reserve() > max_ins_size_reorg) {
     goto error;
   }
 

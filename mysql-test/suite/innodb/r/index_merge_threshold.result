@@ -934,7 +934,7 @@ SELECT name,count_reset FROM information_schema.innodb_metrics
 WHERE name like 'index_page_merge_%';
 name	count_reset
 index_page_merge_attempts	1
-index_page_merge_successful	1
+index_page_merge_successful	0
 set global innodb_purge_stop_now=ON;
 delete from tab1 where a = 31;
 set global innodb_purge_run_now=ON;
@@ -943,7 +943,7 @@ SELECT name,count_reset FROM information_schema.innodb_metrics
 WHERE name like 'index_page_merge_%';
 name	count_reset
 index_page_merge_attempts	2
-index_page_merge_successful	2
+index_page_merge_successful	0
 set global innodb_purge_stop_now=ON;
 delete from tab1 where a = 30;
 set global innodb_purge_run_now=ON;
@@ -951,8 +951,8 @@ set global innodb_purge_run_now=ON;
 SELECT name,count_reset FROM information_schema.innodb_metrics
 WHERE name like 'index_page_merge_%';
 name	count_reset
-index_page_merge_attempts	2
-index_page_merge_successful	2
+index_page_merge_attempts	3
+index_page_merge_successful	1
 DROP TABLE tab1;
 # test to confirm behavior (MERGE_THRESHOLD=45)
 CREATE TABLE tab1 (a bigint primary key, b blob) engine=InnoDB row_format=dynamic STATS_PERSISTENT=0;
@@ -1073,7 +1073,7 @@ SELECT name,count_reset FROM information_schema.innodb_metrics
 WHERE name like 'index_page_merge_%';
 name	count_reset
 index_page_merge_attempts	1
-index_page_merge_successful	1
+index_page_merge_successful	0
 set global innodb_purge_stop_now=ON;
 delete from tab1 where a = 30;
 set global innodb_purge_run_now=ON;
@@ -1082,7 +1082,7 @@ SELECT name,count_reset FROM information_schema.innodb_metrics
 WHERE name like 'index_page_merge_%';
 name	count_reset
 index_page_merge_attempts	2
-index_page_merge_successful	2
+index_page_merge_successful	1
 DROP TABLE tab1;
 # test to confirm behavior (MERGE_THRESHOLD=40)
 CREATE TABLE tab1 (a bigint primary key, b blob) engine=InnoDB row_format=dynamic STATS_PERSISTENT=0;
@@ -1334,7 +1334,7 @@ SELECT name,count_reset FROM information_schema.innodb_metrics
 WHERE name like 'index_page_merge_%';
 name	count_reset
 index_page_merge_attempts	1
-index_page_merge_successful	1
+index_page_merge_successful	0
 set global innodb_purge_stop_now=ON;
 delete from tab1 where a = 30;
 set global innodb_purge_run_now=ON;
@@ -1343,5 +1343,5 @@ SELECT name,count_reset FROM information_schema.innodb_metrics
 WHERE name like 'index_page_merge_%';
 name	count_reset
 index_page_merge_attempts	2
-index_page_merge_successful	2
+index_page_merge_successful	1
 DROP TABLE tab1;
