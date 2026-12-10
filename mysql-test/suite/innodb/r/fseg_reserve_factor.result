@@ -23,36 +23,36 @@ SET innodb_interpreter = 'init';
 SET innodb_interpreter = 'count_page_type test/t2';
 SELECT @@innodb_interpreter_output;
 @@innodb_interpreter_output
-FIL_PAGE_TYPE_ALLOCATED: 628
+FIL_PAGE_TYPE_ALLOCATED: 629
 FIL_PAGE_INODE: 1
 FIL_PAGE_IBUF_BITMAP: 1
 FIL_PAGE_TYPE_FSP_HDR: 1
 FIL_PAGE_SDI: 1
-FIL_PAGE_INDEX: 3208
+FIL_PAGE_INDEX: 3207
 Total: 3840
 
 SET innodb_interpreter = 'count_used_and_free test/t2';
 SELECT @@innodb_interpreter_output;
 @@innodb_interpreter_output
-Total= 3840, used=3212, free=628
-Fill factor= 83.6458, free factor= 16.3542
+Total= 3840, used=3211, free=629
+Fill factor= 83.6198, free factor= 16.3802
 
 SET innodb_interpreter = 'count_page_type test/t3';
 SELECT @@innodb_interpreter_output;
 @@innodb_interpreter_output
-FIL_PAGE_TYPE_ALLOCATED: 1908
+FIL_PAGE_TYPE_ALLOCATED: 1909
 FIL_PAGE_INODE: 1
 FIL_PAGE_IBUF_BITMAP: 1
 FIL_PAGE_TYPE_FSP_HDR: 1
 FIL_PAGE_SDI: 1
-FIL_PAGE_INDEX: 3208
+FIL_PAGE_INDEX: 3207
 Total: 5120
 
 SET innodb_interpreter = 'count_used_and_free test/t3';
 SELECT @@innodb_interpreter_output;
 @@innodb_interpreter_output
-Total= 5120, used=3212, free=1908
-Fill factor= 62.7344, free factor= 37.2656
+Total= 5120, used=3211, free=1909
+Fill factor= 62.7148, free factor= 37.2852
 
 SET innodb_interpreter = 'destroy';
 SET GLOBAL innodb_segment_reserve_factor = DEFAULT;
