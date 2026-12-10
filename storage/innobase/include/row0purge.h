@@ -90,6 +90,11 @@ struct Compare_page_free_tuple {
 
 /* Purge node structure */
 
+/** innodb_purge_steal: a purge thread that has purged all records of its
+batch takes records of the batch from another purge thread
+(row_purge_steal_recs()). Benchmark knob, read only. */
+extern bool row_purge_steal;
+
 /** innodb_purge_keep_table_open: a purge thread keeps the table of an undo
 record open for the next record of its batch. Benchmark knob. */
 extern bool row_purge_keep_table_open;

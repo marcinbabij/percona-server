@@ -34,6 +34,8 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "row0purge.h"
 
 #include <stddef.h>
+#include <iterator>
+#include <mutex>
 
 #include "current_thd.h"
 #include "debug_sync.h"
@@ -1213,6 +1215,48 @@ static void row_purge(purge_node_t *node,       /*!< in: row purge node */
   }
 }
 
+bool row_purge_steal = false;
+
+/** Protects purge_node_t::recs of all purge nodes while a batch runs, with
+innodb_purge_steal only: a purge thread then takes records from the list of
+another (row_purge_steal_recs()). */
+static std::mutex row_purge_recs_mutex;
+
+/** Moves the newer half of the records left to the purge node with the most
+of them to a purge node that has purged all of its own. A batch ends when its
+slowest thread ends, and the records are spread by count (or by table), not
+by cost. Records of one table may go to several threads
+(Purge_groups_t::distribute()); each purge step checks the record it removes
+under the page latches, so the order between threads does not matter.
+The caller holds row_purge_recs_mutex.
+@param[in,out]  node    purge node of the caller, its recs empty
+@return true if records were moved to node */
+static bool row_purge_steal_recs(purge_node_t *node) {
+  purge_node_t *victim = nullptr;
+  size_t most = 0;
+  for (auto thr : purge_sys->query->thrs) {
+    auto other = static_cast<purge_node_t *>(thr->child);
+    /* recs is nullptr outside a batch and after row_purge_end(). */
+    if (other == node || other->recs == nullptr) {
+      continue;
+    }
+    if (other->recs->size() > most) {
+      most = other->recs->size();
+      victim = other;
+    }
+  }
+  /* A last record is left to its owner, which is about to purge it. */
+  if (most < 2) {
+    return false;
+  }
+  /* No allocation: both lists use purge_sys->heap, which is not thread
+  safe. */
+  node->recs->splice(node->recs->end(), *victim->recs,
+                     std::prev(victim->recs->end(), most / 2),
+                     victim->recs->end());
+  return true;
+}
+
 /** Reset the purge query thread.
 @param[in,out]  thr             The query thread to execute */
 static void row_purge_end(que_thr_t *thr) {
@@ -1225,6 +1269,11 @@ static void row_purge_end(que_thr_t *thr) {
   thr->run_node = que_node_get_parent(node);
 
   if (node->recs != nullptr) {
+    /* Other purge threads look at node->recs in row_purge_steal_recs(). */
+    std::unique_lock<std::mutex> guard(row_purge_recs_mutex, std::defer_lock);
+    if (row_purge_steal) {
+      guard.lock();
+    }
     ut_ad(node->recs->empty());
 
     /* Note: We call the destructor explicitly here, but don't
@@ -1267,25 +1316,39 @@ que_thr_t *row_purge_step(que_thr_t *thr) {
 
   ut_ad(que_node_get_type(node) == QUE_NODE_PURGE);
 
-  if (node->recs != nullptr && !node->recs->empty()) {
-    purge_node_t::rec_t rec;
+  purge_node_t::rec_t rec;
+  bool found = false;
 
-    rec = node->recs->front();
-    node->recs->pop_front();
+  if (node->recs != nullptr) {
+    std::unique_lock<std::mutex> guard(row_purge_recs_mutex, std::defer_lock);
+    if (row_purge_steal) {
+      guard.lock();
+      if (node->recs->empty()) {
+        row_purge_steal_recs(node);
+      }
+    }
+    if (!node->recs->empty()) {
+      rec = node->recs->front();
+      node->recs->pop_front();
+      found = true;
+    }
+  }
 
+  if (!found) {
+    row_purge_end(thr);
+  } else {
     node->roll_ptr = rec.roll_ptr;
     node->modifier_trx_id = rec.modifier_trx_id;
 
     row_purge(node, rec.undo_rec, thr);
 
-    if (node->recs->empty()) {
+    /* With innodb_purge_steal, an empty list ends the batch at the next
+    step, after an attempt to take records of another thread. */
+    if (node->recs->empty() && !row_purge_steal) {
       row_purge_end(thr);
     } else {
       thr->run_node = node;
     }
-
-  } else {
-    row_purge_end(thr);
   }
 
   /* Most probably this is not needed at all, because purge for virtual columns

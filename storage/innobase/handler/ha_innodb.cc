@@ -23458,6 +23458,13 @@ static MYSQL_SYSVAR_ULONG(
     nullptr, 0, 0, UINT32_MAX, 0);
 
 static MYSQL_SYSVAR_BOOL(
+    purge_steal, row_purge_steal, PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
+    "A purge thread that has purged all records of its batch takes the newer "
+    "half of the records left to the purge thread with the most of them. "
+    "Benchmark knob.",
+    nullptr, nullptr, false);
+
+static MYSQL_SYSVAR_BOOL(
     purge_keep_table_open, row_purge_keep_table_open, PLUGIN_VAR_OPCMDARG,
     "A purge thread keeps the table of an undo record open (reference and "
     "shared MDL) for the next record of the same table in its batch, instead "
@@ -24822,6 +24829,7 @@ static SYS_VAR *innobase_system_variables[] = {
     MYSQL_SYSVAR(max_purge_lag),
     MYSQL_SYSVAR(max_purge_lag_delay),
     MYSQL_SYSVAR(purge_keep_table_open),
+    MYSQL_SYSVAR(purge_steal),
     MYSQL_SYSVAR(old_blocks_pct),
     MYSQL_SYSVAR(old_blocks_time),
     MYSQL_SYSVAR(open_files),
