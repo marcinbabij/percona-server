@@ -787,17 +787,16 @@ static inline void rw_lock_x_unlock(rw_lock_t *L) {
   rw_lock_x_unlock_gen(L, 0);
 }
 
-/** Per-thread open-addressed table of rw-locks this thread holds, plus the
-registry of those tables. S and X/SX file and line live here. writer_thread
-stays on the lock for recursive X and ownership handoff. */
+/** Per-thread stack of rw-locks this thread holds, plus the registry of those
+stacks. S and X/SX file and line live here. writer_thread stays on the lock
+for recursive X and ownership handoff. */
 class Rw_lock_holders {
  public:
-  /** Initial open-addressed table. 512 slots hold 256 entries at 50% fill.
-  A thread that passes that grows by doubling, so the common case stays small
-  and a fat LOB mini-transaction gets a larger table instead of a long probe. */
-  static constexpr size_t k_min_cap = 512;
-  /** Hard stop so a leaked slot cannot grow without bound. 50% of this is
-  524288 simultaneous entries. */
+  /** Initial stack capacity. A thread that needs more grows it by doubling,
+  so the common case stays in one small inline array and a fat LOB
+  mini-transaction gets a larger one. */
+  static constexpr size_t k_min_cap = 64;
+  /** Hard stop so a leaked slot cannot grow without bound. */
   static constexpr size_t k_max_cap = 1 << 20;
 
   /** Receives lock, thread id, mode, file and line of one entry. */
@@ -807,14 +806,13 @@ class Rw_lock_holders {
   static Rw_lock_holders &instance();
 
   /** Record one acquire. pass != 0 is skipped: another thread may unlock.
-  Insert claims the first null bucket on the probe. A recursive acquire of the
-  same lock inserts another entry. */
-  void note(rw_lock_t *lock, ulint pass, ut::Location location, uint8_t mode);
+  The entry is pushed on top of the stack. A recursive acquire of the same
+  lock pushes another entry. */
+  static void note(rw_lock_t *lock, ulint pass, ut::Location location,
+                   uint8_t mode);
 
-  /** Drop one matching entry. pass != 0 was not recorded. Walks the probe
-  including across nulls, because a deleted neighbor must not hide this lock.
-  Stops after one lap. */
-  void drop(rw_lock_t *lock, ulint pass, uint8_t mode);
+  /** Drop the most recent matching entry. pass != 0 was not recorded. */
+  static void drop(rw_lock_t *lock, ulint pass, uint8_t mode);
 
   /** @return number of S entries of lock in all threads */
   [[nodiscard]] size_t s_count(const rw_lock_t *lock) const;
@@ -831,7 +829,7 @@ class Rw_lock_holders {
   Rw_lock_holders &operator=(const Rw_lock_holders &) = delete;
 
   /** @return the calling thread's table, linked on first use */
-  Thread_table &mine();
+  static Thread_table &mine();
 
   void link(Thread_table *table);
   void unlink(Thread_table *table);

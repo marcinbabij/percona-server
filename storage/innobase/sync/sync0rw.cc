@@ -42,7 +42,6 @@ this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "univ.i"
 
-#include <bit>
 #include <cstdio>
 #include <new>
 #include <string>
@@ -67,11 +66,16 @@ Rw_lock_holders &Rw_lock_holders::instance() {
   return holders;
 }
 
-/** Rw-locks held by one thread */
+/** Rw-locks held by one thread, as a stack. Latches are mostly released in the
+reverse order of their acquisition (mini-transaction commit, latch coupling
+releases the parent right after the child is latched), so an acquire writes the
+slot at top and a release finds its entry within the first slot or two below
+top. Both touch only the cache lines at top. A release below top leaves a null
+hole; top shrinks over the holes when the entries above them are released, and
+make_room() compacts them if top reaches cap first. */
 struct Rw_lock_holders::Thread_table {
-  static_assert((k_min_cap & (k_min_cap - 1)) == 0);
-  static_assert((k_max_cap & (k_max_cap - 1)) == 0);
-  static_assert(k_min_cap >= 2);
+  static_assert(k_min_cap >= 4);
+  static_assert(k_max_cap > k_min_cap);
 
   /** Only the owner writes. Readers can observe fields from two acquisitions
   while the owner runs. The wait-array mutex stabilizes a waiting owner. */
@@ -93,11 +97,14 @@ struct Rw_lock_holders::Thread_table {
 
   /** Used until the first grow. Not freed. */
   Slot inline_slots[k_min_cap]{};
-  /** Heap table after the first grow. Null while slots points at
+  /** Heap array after the first grow. Null while slots points at
   inline_slots. */
   Slot *heap{};
   Slot *slots{inline_slots};
   size_t cap{k_min_cap};
+  /** Slots at top and above are null. Only the owner writes it; a walk reads
+  the slots below it. */
+  std::atomic<size_t> top{0};
   std::thread::id id{std::this_thread::get_id()};
   Thread_table *next{};
 
@@ -106,107 +113,89 @@ struct Rw_lock_holders::Thread_table {
   Thread_table(const Thread_table &) = delete;
   Thread_table &operator=(const Thread_table &) = delete;
 
-  static constexpr uint64_t k_mix = 0xb5eb6fbadd39bf9bull;
-
-  [[nodiscard]] size_t bucket(const rw_lock_t *lock) const {
-    const int shift = 64 - std::bit_width(cap - 1);
-    const auto x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(lock));
-    return static_cast<size_t>((x * k_mix) >> shift);
-  }
-
-  /** Double the table and rehash. Keeps occupancy at or below 50%. */
-  void grow();
+  /** Called when top reached cap: compacts the holes when there are enough of
+  them, otherwise doubles the array. */
+  void make_room();
 
   void insert(rw_lock_t *lock, ut::Location location, uint8_t mode) {
-    /* 50% fill. Doubling then leaves the copied entries at 25%. */
-    if (n_used >= cap / 2) {
-      grow();
+    if (top.load(std::memory_order_relaxed) == cap) {
+      make_room();
     }
-    const auto h = bucket(lock);
-    for (size_t n = 0; n < cap; ++n) {
-      auto &slot = slots[(h + n) & (cap - 1)];
-      if (slot.lock.load(std::memory_order_relaxed) != nullptr) {
-        continue;
-      }
-      slot.store(lock, location, mode);
-      ++n_used;
-      return;
-    }
-    /* Every current holder must be recorded. A missing slot hides it from
-    deadlock detection. */
-    ut_error;
+    const auto n = top.load(std::memory_order_relaxed);
+    slots[n].store(lock, location, mode);
+    top.store(n + 1, std::memory_order_relaxed);
   }
 
   void erase_one(rw_lock_t *lock, uint8_t mode) {
-    const auto h = bucket(lock);
-    for (size_t n = 0; n < cap; ++n) {
-      auto &slot = slots[(h + n) & (cap - 1)];
+    auto n = top.load(std::memory_order_relaxed);
+    for (size_t i = n; i-- > 0;) {
+      auto &slot = slots[i];
       if (slot.lock.load(std::memory_order_relaxed) != lock ||
           slot.mode.load(std::memory_order_relaxed) != mode) {
         continue;
       }
       slot.lock.store(nullptr, std::memory_order_relaxed);
-      if (n_used > 0) {
-        --n_used;
+      if (i + 1 == n) {
+        do {
+          --n;
+        } while (n > 0 &&
+                 slots[n - 1].lock.load(std::memory_order_relaxed) == nullptr);
+        top.store(n, std::memory_order_relaxed);
       }
       return;
     }
     /* note() recorded this acquire. Unlock on this thread must find it. */
     ut_error;
   }
-
-  /** Slots occupied in this thread right now. */
-  size_t n_used{};
 };
 
-void Rw_lock_holders::Thread_table::grow() {
-  if (cap >= k_max_cap) {
-    /* Occupancy is already at the 50% ceiling of the largest table. */
-    ut_error;
-  }
-  const size_t new_cap = cap << 1;
-  Slot *fresh = new (std::nothrow) Slot[new_cap]{};
-  if (fresh == nullptr) {
-    ut_error;
-  }
-
-  const int shift = 64 - std::bit_width(new_cap - 1);
+void Rw_lock_holders::Thread_table::make_room() {
+  size_t used = 0;
   for (size_t i = 0; i < cap; ++i) {
-    const Slot &src = slots[i];
-    const auto *held = src.lock.load(std::memory_order_relaxed);
-    if (held == nullptr) {
-      continue;
+    used += slots[i].lock.load(std::memory_order_relaxed) != nullptr;
+  }
+  /* A quarter or more of holes: compact in place. Fewer: double, so that
+  compaction does not run again after a few more inserts. */
+  Slot *fresh = nullptr;
+  if (used > cap - cap / 4) {
+    if (cap >= k_max_cap) {
+      ut_error;
     }
-    const auto x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(held));
-    const size_t h = static_cast<size_t>((x * k_mix) >> shift);
-    bool placed = false;
-    for (size_t n = 0; n < new_cap; ++n) {
-      Slot &dst = fresh[(h + n) & (new_cap - 1)];
-      if (dst.lock.load(std::memory_order_relaxed) != nullptr) {
-        continue;
-      }
-      dst.store(held,
-                {src.file.load(std::memory_order_relaxed),
-                 src.line.load(std::memory_order_relaxed)},
-                src.mode.load(std::memory_order_relaxed));
-      placed = true;
-      break;
-    }
-    if (!placed) {
-      delete[] fresh;
+    fresh = new (std::nothrow) Slot[cap << 1]{};
+    if (fresh == nullptr) {
       ut_error;
     }
   }
-
-  /* Publish under m_mutex so a deadlock scan walks either the old table or
-  the new one, never a freed one. The scan holds m_mutex for the whole walk. */
+  /* Entries keep their order, so the most recent acquire stays on top. They
+  move under m_mutex, so a walk sees every entry exactly once and never a freed
+  array. */
+  Slot *to = fresh != nullptr ? fresh : slots;
   Slot *old = nullptr;
   {
     std::lock_guard<std::mutex> guard(Rw_lock_holders::instance().m_mutex);
-    old = heap;
-    heap = fresh;
-    slots = fresh;
-    cap = new_cap;
+    size_t n = 0;
+    for (size_t i = 0; i < cap; ++i) {
+      Slot &from = slots[i];
+      const auto *held = from.lock.load(std::memory_order_relaxed);
+      if (held == nullptr) {
+        continue;
+      }
+      if (&to[n] != &from) {
+        to[n].store(held,
+                    {from.file.load(std::memory_order_relaxed),
+                     from.line.load(std::memory_order_relaxed)},
+                    from.mode.load(std::memory_order_relaxed));
+        from.lock.store(nullptr, std::memory_order_relaxed);
+      }
+      ++n;
+    }
+    if (fresh != nullptr) {
+      old = heap;
+      heap = fresh;
+      slots = fresh;
+      cap <<= 1;
+    }
+    top.store(n, std::memory_order_relaxed);
   }
   delete[] old;
 }
@@ -256,7 +245,8 @@ void Rw_lock_holders::unlink(Thread_table *table) {
 void Rw_lock_holders::for_each_entry(const Entry_visitor &fn) const {
   std::lock_guard<std::mutex> guard(m_mutex);
   for (auto *table = m_head; table != nullptr; table = table->next) {
-    for (size_t i = 0; i < table->cap; ++i) {
+    const auto n = table->top.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < n; ++i) {
       const auto &slot = table->slots[i];
       const auto *held = slot.lock.load(std::memory_order_relaxed);
       if (held == nullptr) {
@@ -799,7 +789,7 @@ static inline bool rw_lock_x_lock_low(
 
   ut_d(rw_lock_add_debug_info(lock, pass, RW_LOCK_X, {file_name, line}));
 
-  Rw_lock_holders::instance().note(lock, pass, {file_name, line}, RW_LOCK_X);
+  Rw_lock_holders::note(lock, pass, {file_name, line}, RW_LOCK_X);
 
   return true;
 }
@@ -858,7 +848,7 @@ bool rw_lock_sx_lock_low(rw_lock_t *lock, ulint pass, ut::Location location) {
 
   ut_d(rw_lock_add_debug_info(lock, pass, RW_LOCK_SX, location));
 
-  Rw_lock_holders::instance().note(lock, pass, location, RW_LOCK_SX);
+  Rw_lock_holders::note(lock, pass, location, RW_LOCK_SX);
 
   return true;
 }

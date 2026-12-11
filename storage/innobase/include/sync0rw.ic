@@ -251,7 +251,7 @@ bool rw_lock_s_lock_low(rw_lock_t *lock, ulint pass [[maybe_unused]],
 
   ut_d(rw_lock_add_debug_info(lock, pass, RW_LOCK_S, location));
 
-  Rw_lock_holders::instance().note(lock, pass, location, RW_LOCK_S);
+  Rw_lock_holders::note(lock, pass, location, RW_LOCK_S);
 
   return true; /* locking succeeded */
 }
@@ -326,7 +326,7 @@ static inline bool rw_lock_x_lock_func_nowait(rw_lock_t *lock,
 
   ut_d(rw_lock_add_debug_info(lock, 0, RW_LOCK_X, location));
 
-  Rw_lock_holders::instance().note(lock, 0, location, RW_LOCK_X);
+  Rw_lock_holders::note(lock, 0, location, RW_LOCK_X);
 
   ut_ad(rw_lock_validate(lock));
 
@@ -341,7 +341,7 @@ static inline void rw_lock_s_unlock_func(ulint pass, rw_lock_t *lock) {
   ut_ad(lock->lock_word > -X_LOCK_DECR);
   ut_ad(lock->lock_word != 0);
   ut_ad(lock->lock_word < X_LOCK_DECR);
-  Rw_lock_holders::instance().drop(lock, pass, RW_LOCK_S);
+  Rw_lock_holders::drop(lock, pass, RW_LOCK_S);
 
   ut_d(rw_lock_remove_debug_info(lock, pass, RW_LOCK_S));
 
@@ -365,7 +365,7 @@ another thread to unlock
 static inline void rw_lock_x_unlock_func(ulint pass, rw_lock_t *lock) {
   ut_ad(lock->lock_word == 0 || lock->lock_word == -X_LOCK_HALF_DECR ||
         lock->lock_word <= -X_LOCK_DECR);
-  Rw_lock_holders::instance().drop(lock, pass, RW_LOCK_X);
+  Rw_lock_holders::drop(lock, pass, RW_LOCK_X);
 
   /* lock->recursive == true implies that the lock->writer_thread is the
   current writer. If we are the last of the recursive callers then we must unset
@@ -418,7 +418,7 @@ static inline void rw_lock_sx_unlock_func(ulint pass, rw_lock_t *lock) {
   ut_ad(rw_lock_get_sx_lock_count(lock));
   ut_ad(lock->sx_recursive > 0);
 
-  Rw_lock_holders::instance().drop(lock, pass, RW_LOCK_SX);
+  Rw_lock_holders::drop(lock, pass, RW_LOCK_SX);
   lock->decrement_sx_recursive();
 
   ut_d(rw_lock_remove_debug_info(lock, pass, RW_LOCK_SX));
