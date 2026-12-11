@@ -73,11 +73,22 @@ struct Rw_lock_holders::Thread_table {
   static_assert((k_max_cap & (k_max_cap - 1)) == 0);
   static_assert(k_min_cap >= 2);
 
+  /** Only the owner writes. Readers can observe fields from two acquisitions
+  while the owner runs. The wait-array mutex stabilizes a waiting owner. */
   struct Slot {
-    rw_lock_t *lock{};
-    const char *file{};
-    uint16_t line{};
-    uint8_t mode{};
+    std::atomic<const rw_lock_t *> lock{nullptr};
+    std::atomic<const char *> file{nullptr};
+    std::atomic<uint16_t> line{0};
+    std::atomic<uint8_t> mode{0};
+
+    void store(const rw_lock_t *held, ut::Location location,
+               uint8_t held_mode) {
+      file.store(location.filename, std::memory_order_relaxed);
+      line.store(static_cast<uint16_t>(location.line),
+                 std::memory_order_relaxed);
+      mode.store(held_mode, std::memory_order_relaxed);
+      lock.store(held, std::memory_order_relaxed);
+    }
   };
 
   /** Used until the first grow. Not freed. */
@@ -114,13 +125,10 @@ struct Rw_lock_holders::Thread_table {
     const auto h = bucket(lock);
     for (size_t n = 0; n < cap; ++n) {
       auto &slot = slots[(h + n) & (cap - 1)];
-      if (slot.lock != nullptr) {
+      if (slot.lock.load(std::memory_order_relaxed) != nullptr) {
         continue;
       }
-      slot.lock = lock;
-      slot.file = location.filename;
-      slot.line = static_cast<uint16_t>(location.line);
-      slot.mode = mode;
+      slot.store(lock, location, mode);
       ++n_used;
       return;
     }
@@ -133,10 +141,11 @@ struct Rw_lock_holders::Thread_table {
     const auto h = bucket(lock);
     for (size_t n = 0; n < cap; ++n) {
       auto &slot = slots[(h + n) & (cap - 1)];
-      if (slot.lock != lock || slot.mode != mode) {
+      if (slot.lock.load(std::memory_order_relaxed) != lock ||
+          slot.mode.load(std::memory_order_relaxed) != mode) {
         continue;
       }
-      slot.lock = nullptr;
+      slot.lock.store(nullptr, std::memory_order_relaxed);
       if (n_used > 0) {
         --n_used;
       }
@@ -163,19 +172,23 @@ void Rw_lock_holders::Thread_table::grow() {
 
   const int shift = 64 - std::bit_width(new_cap - 1);
   for (size_t i = 0; i < cap; ++i) {
-    Slot &src = slots[i];
-    if (src.lock == nullptr) {
+    const Slot &src = slots[i];
+    const auto *held = src.lock.load(std::memory_order_relaxed);
+    if (held == nullptr) {
       continue;
     }
-    const auto x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src.lock));
+    const auto x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(held));
     const size_t h = static_cast<size_t>((x * k_mix) >> shift);
     bool placed = false;
     for (size_t n = 0; n < new_cap; ++n) {
       Slot &dst = fresh[(h + n) & (new_cap - 1)];
-      if (dst.lock != nullptr) {
+      if (dst.lock.load(std::memory_order_relaxed) != nullptr) {
         continue;
       }
-      dst = src;
+      dst.store(held,
+                {src.file.load(std::memory_order_relaxed),
+                 src.line.load(std::memory_order_relaxed)},
+                src.mode.load(std::memory_order_relaxed));
       placed = true;
       break;
     }
@@ -245,10 +258,15 @@ void Rw_lock_holders::for_each_entry(const Entry_visitor &fn) const {
   for (auto *table = m_head; table != nullptr; table = table->next) {
     for (size_t i = 0; i < table->cap; ++i) {
       const auto &slot = table->slots[i];
-      if (slot.lock == nullptr) {
+      const auto *held = slot.lock.load(std::memory_order_relaxed);
+      if (held == nullptr) {
         continue;
       }
-      fn(slot.lock, table->id, slot.mode, slot.file, slot.line);
+      // A running owner can still be filling its first source location.
+      const char *file = slot.file.load(std::memory_order_relaxed);
+      fn(held, table->id, slot.mode.load(std::memory_order_relaxed),
+         file != nullptr ? file : "unknown",
+         slot.line.load(std::memory_order_relaxed));
     }
   }
 }

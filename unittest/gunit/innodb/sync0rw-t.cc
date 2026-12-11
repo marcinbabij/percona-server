@@ -26,6 +26,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -233,6 +234,44 @@ TEST(sync0rw, rw_lock_reader_thread) {
     free(rw_lock);
   }
 
+  sync_check_close();
+  os_event_global_destroy();
+}
+
+/** A fresh owner's first resize preserves duplicate acquisitions and their
+ * sites. */
+TEST(sync0rw, holder_metadata_after_grow) {
+  os_event_global_init();
+  sync_check_init(4);
+  alignas(rw_lock_t) unsigned char storage[sizeof(rw_lock_t)];
+  auto *lock = reinterpret_cast<rw_lock_t *>(storage);
+  rw_lock_create(PSI_NOT_INSTRUMENTED, lock, LATCH_ID_BUF_BLOCK_LOCK);
+
+  std::thread([lock] {
+    auto &holders = Rw_lock_holders::instance();
+    constexpr size_t count = Rw_lock_holders::k_min_cap / 2 + 1;
+    for (size_t i = 0; i < count; ++i) {
+      const ut::Location site{__FILE__, i + 1};
+      rw_lock_x_lock(lock, site);
+    }
+    std::bitset<count> sites;
+    holders.for_each_entry([&](const rw_lock_t *held, std::thread::id thread,
+                               uint8_t mode, const char *file, uint16_t line) {
+      if (held != lock) return;
+      EXPECT_EQ(thread, std::this_thread::get_id());
+      EXPECT_EQ(mode, RW_LOCK_X);
+      EXPECT_STREQ(file, __FILE__);
+      ASSERT_GE(line, 1);
+      ASSERT_LE(line, count);
+      sites.set(line - 1);
+    });
+    EXPECT_TRUE(sites.all());
+    for (size_t i = 0; i < count; ++i) rw_lock_x_unlock(lock);
+    holders.for_each_entry(
+        [lock](const rw_lock_t *held, auto...) { EXPECT_NE(held, lock); });
+  }).join();
+
+  rw_lock_free(lock);
   sync_check_close();
   os_event_global_destroy();
 }

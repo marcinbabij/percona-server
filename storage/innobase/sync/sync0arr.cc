@@ -185,6 +185,10 @@ static os_event_t sync_cell_get_event(
 sync_cell_t *sync_array_reserve_cell(sync_array_t *arr, void *object,
                                      ulint type, ut::Location location) {
   sync_cell_t *cell;
+  /* Read before the mutex: the clock can be slow, and other waiters queue on
+  arr->mutex meanwhile. The reservation time then counts the mutex wait too. */
+  const auto thread_id = std::this_thread::get_id();
+  const auto reservation_time = std::chrono::steady_clock::now();
 
   sync_array_enter(arr);
 
@@ -231,11 +235,9 @@ sync_cell_t *sync_array_reserve_cell(sync_array_t *arr, void *object,
   cell->file = location.filename;
   cell->line = location.line;
 
+  cell->thread_id = thread_id;
+  cell->reservation_time = reservation_time;
   sync_array_exit(arr);
-
-  cell->thread_id = std::this_thread::get_id();
-
-  cell->reservation_time = std::chrono::steady_clock::now();
 
   /* Make sure the event is reset and also store the value of
   signal_count at which the event was reset. */
