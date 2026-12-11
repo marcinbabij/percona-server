@@ -55,6 +55,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "sync0arr_impl.h"
 #include "sync0debug.h"
 #include "sync0sync.h"
+#include "ut0counter.h"
 
 /** User configured sync array size */
 ulong srv_sync_array_size = 1;
@@ -67,7 +68,7 @@ mutexes and read-write locks */
 sync_array_t **sync_wait_array;
 
 /** count of how many times an object has been signalled */
-static ulint sg_count;
+static Counter::Shards<> sg_count;
 
 #define sync_array_exit(a) mutex_exit(&(a)->mutex)
 #define sync_array_enter(a) mutex_enter(&(a)->mutex)
@@ -821,7 +822,9 @@ static bool sync_arr_cell_can_wake_up(
 }
 
 /** Increments the signalled count. */
-void sync_array_object_signalled() { ++sg_count; }
+void sync_array_object_signalled() {
+  Counter::inc(sg_count, ut::this_thread_hash);
+}
 
 /** If the wakeup algorithm does not work perfectly at semaphore releases,
  this function will do the waking (see the comment in mutex_exit). This
@@ -1063,5 +1066,6 @@ void sync_array_print(FILE *file) /*!< in/out: Print to this stream */
     sync_array_print_info(file, sync_wait_array[i]);
   }
 
-  fprintf(file, "OS WAIT ARRAY INFO: signal count " ULINTPF "\n", sg_count);
+  fprintf(file, "OS WAIT ARRAY INFO: signal count %" PRIu64 "\n",
+          Counter::total(sg_count));
 }
