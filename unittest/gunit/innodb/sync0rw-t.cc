@@ -34,7 +34,7 @@
 
 #include "os0thread.h"
 #include "sync0arr.h"
-#include "sync0arr_impl.h"
+#include "sync0rw.h"
 #include "sync0types.h"
 #include "ut0mutex.h"
 
@@ -151,25 +151,7 @@ TEST(sync0rw, rw_lock_reader_thread) {
     FILE *tmp_file = tmpfile();
     EXPECT_NE(tmp_file, nullptr);
 
-    for (size_t i = 0; i < sync_array_size; ++i) {
-      sync_array_t *arr = sync_wait_array[i];
-
-      mutex_enter(&arr->mutex);
-
-      for (size_t j = 0; j < arr->next_free_slot; j++) {
-        sync_cell_t &cell = arr->cells[j];
-
-        void *latch = cell.latch.mutex;
-
-        if (latch == nullptr || !cell.waiting) {
-          continue;
-        }
-
-        sync_array_cell_print(tmp_file, &cell);
-      }
-
-      mutex_exit(&arr->mutex);
-    }
+    sync_array_print(tmp_file);
 
     /* Print cells to temporary file, read all content and check it is correct.
      */

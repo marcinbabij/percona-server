@@ -30,8 +30,13 @@ this program; if not, write to the Free Software Foundation, Inc.,
 
  *******************************************************/
 
+#include <optional>
+#include <ranges>
+#include <thread>
+
 #include "sync0arr.h"
 #include "sync0rw.h"
+#include "ut0new.h"
 
 /*
                         WAIT ARRAY
@@ -114,6 +119,33 @@ struct sync_cell_t {
   uint64_t last_scan{0};
 };
 
+/** Entries sorted by Key, filled at most once per pass over a wait array, so
+that a pass with many lookups reads their source once.
+@tparam T    entry type
+@tparam Key  projection of an entry to its key, such as a pointer to member */
+template <typename T, auto Key>
+class sync_pass_index_t {
+ public:
+  using Range = std::ranges::subrange<typename ut::vector<T>::const_iterator>;
+
+  /** Free the entries. The next lookup fills them again. */
+  void release();
+
+  /** Find the entries with a key.
+  @param[in]  pass  pass in progress; a pass other than that of the last fill,
+                    or a release(), makes this call fill the entries again
+  @param[in]  key   key to look for
+  @param[in]  fill  called as fill(entries) with an empty vector to add the
+                    entries of this pass
+  @return entries whose key equals key */
+  template <typename K, typename Fill>
+  Range find(uint64_t pass, const K &key, Fill &&fill);
+
+ private:
+  ut::vector<T> m_entries;
+  std::optional<uint64_t> m_pass;
+};
+
 /* NOTE: It is allowed for a thread to wait for an event allocated for
 the array without owning the protecting mutex (depending on the case:
 OS or database mutex), but all changes (set or reset) to the state of
@@ -154,6 +186,18 @@ struct sync_array_t {
   already fully processed and no deadlock was found "below" it.
   If it has some other value, the cell wasn't visited by this scan before.*/
   uint64_t last_scan{0};
+
+  struct Holder {
+    const rw_lock_t *lock;
+    std::thread::id thread;
+    const char *file;
+    uint16_t line;
+    uint8_t mode;
+  };
+  /** Rw-lock holders by latch, for one pass, see sync_array_end_pass() */
+  sync_pass_index_t<Holder, &Holder::lock> holders;
+  /** Waiting cells by thread, for one deadlock scan */
+  sync_pass_index_t<sync_cell_t *, &sync_cell_t::thread_id> waiters;
 };
 
 /** Locally stored copy of srv_sync_array_size */
@@ -171,9 +215,3 @@ static inline void sync_array_enter(sync_array_t *a) { mutex_enter(&a->mutex); }
  @param[in] n Index of cell to retrieve.
  @return cell */
 sync_cell_t *sync_array_get_nth_cell(sync_array_t *arr, ulint n);
-
-/** Reports info of a wait array cell into a file.
- @param[in] file File where to print.
- @param[in] cell Sync array cell to report.
- */
-void sync_array_cell_print(FILE *file, const sync_cell_t *cell);

@@ -67,6 +67,89 @@ Rw_lock_holders &Rw_lock_holders::instance() {
   return holders;
 }
 
+/** Rw-locks held by one thread */
+struct Rw_lock_holders::Thread_table {
+  static_assert((k_min_cap & (k_min_cap - 1)) == 0);
+  static_assert((k_max_cap & (k_max_cap - 1)) == 0);
+  static_assert(k_min_cap >= 2);
+
+  struct Slot {
+    rw_lock_t *lock{};
+    const char *file{};
+    uint16_t line{};
+    uint8_t mode{};
+  };
+
+  /** Used until the first grow. Not freed. */
+  Slot inline_slots[k_min_cap]{};
+  /** Heap table after the first grow. Null while slots points at
+  inline_slots. */
+  Slot *heap{};
+  Slot *slots{inline_slots};
+  size_t cap{k_min_cap};
+  std::thread::id id{std::this_thread::get_id()};
+  Thread_table *next{};
+
+  Thread_table() = default;
+  ~Thread_table() { delete[] heap; }
+  Thread_table(const Thread_table &) = delete;
+  Thread_table &operator=(const Thread_table &) = delete;
+
+  static constexpr uint64_t k_mix = 0xb5eb6fbadd39bf9bull;
+
+  [[nodiscard]] size_t bucket(const rw_lock_t *lock) const {
+    const int shift = 64 - std::bit_width(cap - 1);
+    const auto x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(lock));
+    return static_cast<size_t>((x * k_mix) >> shift);
+  }
+
+  /** Double the table and rehash. Keeps occupancy at or below 50%. */
+  void grow();
+
+  void insert(rw_lock_t *lock, ut::Location location, uint8_t mode) {
+    /* 50% fill. Doubling then leaves the copied entries at 25%. */
+    if (n_used >= cap / 2) {
+      grow();
+    }
+    const auto h = bucket(lock);
+    for (size_t n = 0; n < cap; ++n) {
+      auto &slot = slots[(h + n) & (cap - 1)];
+      if (slot.lock != nullptr) {
+        continue;
+      }
+      slot.lock = lock;
+      slot.file = location.filename;
+      slot.line = static_cast<uint16_t>(location.line);
+      slot.mode = mode;
+      ++n_used;
+      return;
+    }
+    /* Every current holder must be recorded. A missing slot hides it from
+    deadlock detection. */
+    ut_error;
+  }
+
+  void erase_one(rw_lock_t *lock, uint8_t mode) {
+    const auto h = bucket(lock);
+    for (size_t n = 0; n < cap; ++n) {
+      auto &slot = slots[(h + n) & (cap - 1)];
+      if (slot.lock != lock || slot.mode != mode) {
+        continue;
+      }
+      slot.lock = nullptr;
+      if (n_used > 0) {
+        --n_used;
+      }
+      return;
+    }
+    /* note() recorded this acquire. Unlock on this thread must find it. */
+    ut_error;
+  }
+
+  /** Slots occupied in this thread right now. */
+  size_t n_used{};
+};
+
 void Rw_lock_holders::Thread_table::grow() {
   if (cap >= k_max_cap) {
     /* Occupancy is already at the 50% ceiling of the largest table. */
@@ -123,6 +206,62 @@ Rw_lock_holders::Thread_table &Rw_lock_holders::mine() {
   };
   thread_local Registered registered;
   return registered.table;
+}
+
+void Rw_lock_holders::note(rw_lock_t *lock, ulint pass, ut::Location location,
+                           uint8_t mode) {
+  if (pass != 0) {
+    return;
+  }
+  mine().insert(lock, location, mode);
+}
+
+void Rw_lock_holders::drop(rw_lock_t *lock, ulint pass, uint8_t mode) {
+  if (pass != 0) {
+    return;
+  }
+  mine().erase_one(lock, mode);
+}
+
+void Rw_lock_holders::link(Thread_table *table) {
+  std::lock_guard<std::mutex> guard(m_mutex);
+  table->next = m_head;
+  m_head = table;
+}
+
+void Rw_lock_holders::unlink(Thread_table *table) {
+  std::lock_guard<std::mutex> guard(m_mutex);
+  Thread_table **link = &m_head;
+  while (*link != nullptr && *link != table) {
+    link = &(*link)->next;
+  }
+  if (*link != nullptr) {
+    *link = table->next;
+  }
+}
+
+void Rw_lock_holders::for_each_entry(const Entry_visitor &fn) const {
+  std::lock_guard<std::mutex> guard(m_mutex);
+  for (auto *table = m_head; table != nullptr; table = table->next) {
+    for (size_t i = 0; i < table->cap; ++i) {
+      const auto &slot = table->slots[i];
+      if (slot.lock == nullptr) {
+        continue;
+      }
+      fn(slot.lock, table->id, slot.mode, slot.file, slot.line);
+    }
+  }
+}
+
+size_t Rw_lock_holders::s_count(const rw_lock_t *lock) const {
+  size_t n = 0;
+  for_each_entry([&](const rw_lock_t *held, std::thread::id, uint8_t mode,
+                     const char *, uint16_t) {
+    if (held == lock && mode == RW_LOCK_S) {
+      ++n;
+    }
+  });
+  return n;
 }
 
 /*

@@ -42,6 +42,8 @@ this program; if not, write to the Free Software Foundation, Inc.,
 
 #include <sys/types.h>
 #include <time.h>
+#include <algorithm>
+#include <utility>
 
 #ifndef UNIV_NO_ERR_MSGS
 #include "lock0lock.h"
@@ -81,6 +83,8 @@ The return value is only used in recursive calls (depth>0).
 static bool sync_array_detect_deadlock(sync_array_t *arr, sync_cell_t *cell,
                                        size_t depth, bool fatal_root = true,
                                        bool slots_only = false);
+
+static void sync_array_end_pass(sync_array_t *arr);
 
 #ifdef UNIV_DEBUG
 /** Validates the integrity of the wait array. Checks
@@ -299,6 +303,7 @@ void sync_array_detect_deadlock() {
         sync_array_detect_deadlock(arr, cell, 0);
       }
     }
+    sync_array_end_pass(arr);
     ++arr->last_scan;
     ut_a(arr->last_scan % 2 == 0);
     ut_d(rw_lock_debug_mutex_exit());
@@ -332,6 +337,7 @@ bool sync_array_detect_deadlock_holders_only() {
         found = true;
       }
     }
+    sync_array_end_pass(arr);
     ++arr->last_scan;
     ut_a(arr->last_scan % 2 == 0);
     sync_array_exit(arr);
@@ -364,6 +370,7 @@ void sync_array_wait_event(
   ut_a(arr->last_scan % 2 == 0);
   ++arr->last_scan;
   sync_array_detect_deadlock(arr, cell, 0);
+  sync_array_end_pass(arr);
   ++arr->last_scan;
   ut_a(arr->last_scan % 2 == 0);
   rw_lock_debug_mutex_exit();
@@ -407,7 +414,53 @@ static void sync_array_mutex_print(FILE *file, const Mutex *mutex) {
   );
 }
 
-void sync_array_cell_print(FILE *file, const sync_cell_t *cell) {
+template <typename T, auto Key>
+template <typename K, typename Fill>
+typename sync_pass_index_t<T, Key>::Range sync_pass_index_t<T, Key>::find(
+    uint64_t pass, const K &key, Fill &&fill) {
+  if (m_pass != pass) {
+    m_entries.clear();
+    fill(m_entries);
+    std::ranges::sort(m_entries, {}, Key);
+    m_pass = pass;
+  }
+  return std::ranges::equal_range(std::as_const(m_entries), key, {}, Key);
+}
+
+template <typename T, auto Key>
+void sync_pass_index_t<T, Key>::release() {
+  m_entries.clear();
+  m_entries.shrink_to_fit();
+  m_pass.reset();
+}
+
+/** Return the holders of one latch for this pass under arr->mutex.
+Running owners can change their holdings during a pass. */
+static auto sync_array_holders(sync_array_t *arr, const rw_lock_t *lock) {
+  return arr->holders.find(arr->last_scan, lock, [](auto &holders) {
+    Rw_lock_holders::instance().for_each_entry(
+        [&](const rw_lock_t *held, std::thread::id thread, uint8_t mode,
+            const char *file, uint16_t line) {
+          holders.push_back({held, thread, file, line, mode});
+        });
+  });
+}
+
+/** End a pass over a wait array: a deadlock scan, a long-wait check or a
+status print. The indexes the pass filled are freed: they take memory only
+while a pass runs, not at the size of the largest pass ever, and the next pass
+reads the cells and holder tables again. Printers depend on that: they see the
+same last_scan until the next deadlock scan, so without it a status print would
+reuse the holders read by an earlier print.
+@param[in,out]  arr  wait array; the caller holds arr->mutex */
+static void sync_array_end_pass(sync_array_t *arr) {
+  arr->holders.release();
+  arr->waiters.release();
+}
+
+/** Print a reserved wait cell while holding arr->mutex. */
+static void sync_array_cell_print(FILE *file, sync_array_t *arr,
+                                  const sync_cell_t *cell) {
   rw_lock_t *rwlock;
   ulint type;
   ulint writer;
@@ -455,20 +508,22 @@ void sync_array_cell_print(FILE *file, const sync_cell_t *cell) {
     const auto readers_count = rw_lock_get_reader_count(rwlock);
     const char *x_file = "not yet reserved";
     uint16_t x_line = 0;
-    (void)Rw_lock_holders::instance().writer_location(rwlock, &x_file, &x_line);
     fprintf(file,
             "number of readers " ULINTPF
             ", waiters flag %d"
             ", lock_word: %lx\n",
             readers_count, rwlock->waiters.load(),
             static_cast<ulong>(rwlock->lock_word.load()));
-    Rw_lock_holders::instance().for_each_s(
-        rwlock, [&](std::thread::id holder, const char *holder_file,
-                    uint16_t holder_line) {
-          fprintf(file, "S-lock held by thread id %s file %s line %lu\n",
-                  to_string(holder).c_str(), innobase_basename(holder_file),
-                  static_cast<ulong>(holder_line));
-        });
+    for (const auto &entry : sync_array_holders(arr, rwlock)) {
+      if (entry.mode == RW_LOCK_S) {
+        fprintf(file, "S-lock held by thread id %s file %s line %lu\n",
+                to_string(entry.thread).c_str(), innobase_basename(entry.file),
+                static_cast<ulong>(entry.line));
+      } else if (entry.mode == RW_LOCK_X || entry.mode == RW_LOCK_SX) {
+        x_file = entry.file;
+        x_line = entry.line;
+      }
+    }
     fprintf(file, "Last time write locked in file %s line %lu\n",
             innobase_basename(x_file), static_cast<ulong>(x_line));
   } else {
@@ -480,23 +535,26 @@ void sync_array_cell_print(FILE *file, const sync_cell_t *cell) {
   }
 }
 
-/** Looks for a cell with the given thread id.
- @return pointer to cell or NULL if not found */
-static sync_cell_t *sync_array_find_thread(
-    sync_array_t *arr,      /*!< in: wait array */
-    std::thread::id thread) /*!< in: thread id */
-{
-  for (ulint i = 0; i <= arr->next_free_slot; i++) {
-    sync_cell_t *cell;
-
-    cell = sync_array_get_nth_cell(arr, i);
-
-    if (cell->latch.mutex != nullptr && cell->thread_id == thread) {
-      return (cell); /* Found */
-    }
-  }
-
-  return (nullptr); /* Not found */
+/** Find the cell in which the thread is waiting. The first call of a
+deadlock scan indexes the waiting cells, later calls take O(log n).
+@param[in,out]  arr     wait array with a scan in progress; the caller holds
+                        arr->mutex
+@param[in]      thread  thread to look for
+@return pointer to cell or nullptr if not found */
+static sync_cell_t *sync_array_find_thread(sync_array_t *arr,
+                                           std::thread::id thread) {
+  /* Cells start and stop waiting only under arr->mutex, so the index holds
+  until the scan ends. A thread waits in at most one cell. */
+  const auto cells =
+      arr->waiters.find(arr->last_scan, thread, [arr](auto &waiters) {
+        for (size_t i = 0; i < arr->next_free_slot; ++i) {
+          sync_cell_t *cell = sync_array_get_nth_cell(arr, i);
+          if (cell->waiting) {
+            waiters.push_back(cell);
+          }
+        }
+      });
+  return cells.empty() ? nullptr : cells.front();
 }
 
 /** Recursion step for deadlock detection.
@@ -545,7 +603,7 @@ static bool sync_array_detect_mutex_deadlock(const Mutex *mutex,
   const std::thread::id thread = mutex->peek_owner();
   if (thread != std::thread::id{}) {
     if (sync_array_deadlock_step(arr, thread, depth, fatal_root, slots_only)) {
-      sync_array_cell_print(stderr, cell);
+      sync_array_cell_print(stderr, arr, cell);
 
       return true;
     }
@@ -554,12 +612,21 @@ static bool sync_array_detect_mutex_deadlock(const Mutex *mutex,
   /* No deadlock */
   return false;
 }
-template <typename F>
-bool sync_array_detect_rwlock_deadlock(sync_cell_t *cell, sync_array_t *arr,
-                                       const size_t depth, bool fatal_root,
-                                       bool slots_only, F &&conflicts) {
+
+/** Follow the holders of an rw-lock that keep a waiting cell blocked.
+@param[in]  blockers    rw_lock_flag() of each holder mode that keeps the
+                        request waiting
+@param[in]  own_blocks  whether the waiting thread's own holding counts
+@return true iff a deadlock was found */
+static bool sync_array_detect_rwlock_deadlock(
+    sync_cell_t *cell, sync_array_t *arr, const size_t depth, bool fatal_root,
+    bool slots_only, rw_lock_flags_t blockers, bool own_blocks) {
   auto lock = cell->latch.lock;
   const auto waiter = cell->thread_id;
+  const auto blocks = [&](ulint mode, std::thread::id holder) {
+    return (blockers & rw_lock_flag(mode)) != 0 &&
+           (own_blocks || holder != waiter);
+  };
 #ifdef UNIV_DEBUG
   if (!slots_only) {
     for (auto debug : lock->debug_list) {
@@ -569,10 +636,10 @@ bool sync_array_detect_rwlock_deadlock(sync_cell_t *cell, sync_array_t *arr,
         continue;
       }
       const auto holder = debug->thread_id;
-      if (std::forward<F>(conflicts)(debug->lock_type, waiter == holder)) {
+      if (blocks(debug->lock_type, holder)) {
         if (sync_array_deadlock_step(arr, holder, depth, fatal_root,
                                      slots_only)) {
-          sync_array_cell_print(stderr, cell);
+          sync_array_cell_print(stderr, arr, cell);
           rw_lock_debug_print(stderr, debug);
           return true;
         }
@@ -586,60 +653,40 @@ bool sync_array_detect_rwlock_deadlock(sync_cell_t *cell, sync_array_t *arr,
   comes from that thread's slot list. A reported holder is waiting in this
   array, so it is not running and cannot drop the latch under us. */
   const std::thread::id none{};
-  std::thread::id suspects[2]{};
-  size_t suspects_cnt = 0;
-  {
-    if (lock->recursive.load()) {
-      /* You might be worried about a race-condition: could it happen that the
-      recursive was set to true by some other thread, which now released the
-      lock, and then the writer_thread acquired it to pass it to somebody else,
-      and thus set recursive to false?
-      We double check that recursive is still true after loading writer_thread,
-      and we only report a deadlock if writer_thread is itself not executing.
-      So if a deadlock is reported it must be writer_thread who set recursive to
-      true and is still holding this latch.
-      Note that we always pass RW_LOCK_X as the granted request_type of the
-      blocking thread, even though it could still be waiting for RW_LOCK_WAIT_X.
-      This doesn't really matter as existing callbacks do not differentiate,
-      and more importantly they should rather care about "kind of access right"
-      than "state of latching" (debug_list's lock_type), or "awaited event"
-      (cell's request type). Alas we use the same enum for these concepts.*/
-      const auto thread = lock->writer_thread.load();
-      if (lock->recursive.load() && thread != none &&
-          std::forward<F>(conflicts)(RW_LOCK_X, thread == waiter)) {
-        suspects[suspects_cnt++] = thread;
-      }
-    }
-  }
-  for (size_t i = 0; i < suspects_cnt; ++i) {
-    if (sync_array_deadlock_step(arr, suspects[i], depth, fatal_root,
-                                 slots_only)) {
-      sync_array_cell_print(stderr, cell);
+  if (lock->recursive.load()) {
+    /* You might be worried about a race-condition: could it happen that the
+    recursive was set to true by some other thread, which now released the
+    lock, and then the writer_thread acquired it to pass it to somebody else,
+    and thus set recursive to false?
+    We double check that recursive is still true after loading writer_thread,
+    and we only report a deadlock if writer_thread is itself not executing.
+    So if a deadlock is reported it must be writer_thread who set recursive to
+    true and is still holding this latch.
+    Note that we always pass RW_LOCK_X as the granted request_type of the
+    blocking thread, even though it could still be waiting for RW_LOCK_WAIT_X.
+    This doesn't really matter as rw_lock_flag() maps both to RW_LOCK_FLAG_X,
+    and more importantly they should rather care about "kind of access right"
+    than "state of latching" (debug_list's lock_type), or "awaited event"
+    (cell's request type). Alas we use the same enum for these concepts.*/
+    const auto thread = lock->writer_thread.load();
+    if (lock->recursive.load() && thread != none && blocks(RW_LOCK_X, thread) &&
+        sync_array_deadlock_step(arr, thread, depth, fatal_root, slots_only)) {
+      sync_array_cell_print(stderr, arr, cell);
       return true;
     }
   }
-  /* Only a writer waiting for readers to leave waits for S holders. */
-  if (cell->request_type != RW_LOCK_X_WAIT) {
-    return false;
-  }
   /* S holders live in per-thread slots. A holder extends the cycle only when
   that thread is already waiting in this array, so it cannot release. */
-  for (size_t i = 0; i <= arr->next_free_slot; ++i) {
-    sync_cell_t *holder_cell = sync_array_get_nth_cell(arr, i);
-    if (holder_cell->latch.mutex == nullptr || !holder_cell->waiting) {
+  if ((blockers & RW_LOCK_FLAG_S) == 0) {
+    return false;
+  }
+  for (const auto &entry : sync_array_holders(arr, lock)) {
+    if (!blocks(entry.mode, entry.thread)) {
       continue;
     }
-    if (!Rw_lock_holders::instance().thread_has_s(holder_cell->thread_id,
-                                                  lock)) {
-      continue;
-    }
-    if (!std::forward<F>(conflicts)(RW_LOCK_S,
-                                    holder_cell->thread_id == waiter)) {
-      continue;
-    }
-    if (sync_array_deadlock_step(arr, holder_cell->thread_id, depth, fatal_root,
+    if (sync_array_deadlock_step(arr, entry.thread, depth, fatal_root,
                                  slots_only)) {
-      sync_array_cell_print(stderr, cell);
+      sync_array_cell_print(stderr, arr, cell);
       return true;
     }
   }
@@ -671,38 +718,24 @@ static bool sync_array_detect_deadlock_low(sync_array_t *arr, sync_cell_t *cell,
                                               depth, fatal_root, slots_only);
     }
     case RW_LOCK_X:
-      /* The x-lock request can block infinitely only if someone (cannot be the
-      cell thread) has (wait) x-lock or sx-lock, and he is blocked by start
-      thread */
+    case RW_LOCK_SX:
+      /* The x-lock or sx-lock request can block infinitely only if someone
+      (cannot be the cell thread) has (wait) x-lock or sx-lock, and he is
+      blocked by start thread */
       return sync_array_detect_rwlock_deadlock(
           cell, arr, depth, fatal_root, slots_only,
-          [](auto request_type, bool is_my) {
-            return !is_my && request_type != RW_LOCK_S;
-          });
+          RW_LOCK_FLAG_X | RW_LOCK_FLAG_SX, false);
     case RW_LOCK_X_WAIT:
       /* The (wait) x-lock request can block infinitely only if someone (can be
       also the cell thread) is holding an s-lock */
       return sync_array_detect_rwlock_deadlock(
-          cell, arr, depth, fatal_root, slots_only,
-          [](auto request_type, bool) { return request_type == RW_LOCK_S; });
-    case RW_LOCK_SX:
-      /* The sx-lock request can block infinitely only if someone (cannot be
-      the cell thread) is holding a (wait) x-lock or sx-lock, and he is blocked
-      by start thread */
-      return sync_array_detect_rwlock_deadlock(
-          cell, arr, depth, fatal_root, slots_only,
-          [](auto request_type, bool is_my) {
-            return !is_my && request_type != RW_LOCK_S;
-          });
+          cell, arr, depth, fatal_root, slots_only, RW_LOCK_FLAG_S, true);
     case RW_LOCK_S:
       /* The s-lock request can block infinitely only if someone (can also be
       the cell thread) is holding a (wait) x-lock, and he is blocked by start
       thread */
       return sync_array_detect_rwlock_deadlock(
-          cell, arr, depth, fatal_root, slots_only,
-          [](auto request_type, bool) {
-            return request_type == RW_LOCK_X || request_type == RW_LOCK_X_WAIT;
-          });
+          cell, arr, depth, fatal_root, slots_only, RW_LOCK_FLAG_X, true);
     default:
       ut_error;
   }
@@ -882,7 +915,7 @@ static bool sync_array_print_long_waits_low(
 #endif /* UNIV_NO_ERR_MSGS */
           << "A long semaphore wait:";
 
-      sync_array_cell_print(stderr, cell);
+      sync_array_cell_print(stderr, arr, cell);
       *noticed = true;
     }
 
@@ -896,6 +929,7 @@ static bool sync_array_print_long_waits_low(
       *waiter = cell->thread_id;
     }
   }
+  sync_array_end_pass(arr);
 
   return fatal;
 }
@@ -971,9 +1005,10 @@ static void sync_array_print_info_low(
 
     if (cell->latch.mutex != nullptr) {
       count++;
-      sync_array_cell_print(file, cell);
+      sync_array_cell_print(file, arr, cell);
     }
   }
+  sync_array_end_pass(arr);
 }
 
 /** Prints info of the wait array. */

@@ -42,9 +42,10 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #define sync0rw_h
 
 #include <atomic>
-#include <bit>
 #include <cstdint>
+#include <functional>
 #include <mutex>
+#include <thread>
 
 #include "univ.i"
 #ifndef UNIV_HOTBACKUP
@@ -798,212 +799,48 @@ class Rw_lock_holders {
   /** Hard stop so a leaked slot cannot grow without bound. 50% of this is
   524288 simultaneous entries. */
   static constexpr size_t k_max_cap = 1 << 20;
-  static_assert((k_min_cap & (k_min_cap - 1)) == 0);
-  static_assert((k_max_cap & (k_max_cap - 1)) == 0);
-  static_assert(k_min_cap >= 2);
+
+  /** Receives lock, thread id, mode, file and line of one entry. */
+  using Entry_visitor = std::function<void(const rw_lock_t *, std::thread::id,
+                                           uint8_t, const char *, uint16_t)>;
 
   static Rw_lock_holders &instance();
 
   /** Record one acquire. pass != 0 is skipped: another thread may unlock.
   Insert claims the first null bucket on the probe. A recursive acquire of the
   same lock inserts another entry. */
-  void note(rw_lock_t *lock, ulint pass, ut::Location location, uint8_t mode) {
-    if (pass != 0) {
-      return;
-    }
-    mine().insert(lock, location, mode);
-  }
+  void note(rw_lock_t *lock, ulint pass, ut::Location location, uint8_t mode);
 
   /** Drop one matching entry. pass != 0 was not recorded. Walks the probe
   including across nulls, because a deleted neighbor must not hide this lock.
   Stops after one lap. */
-  void drop(rw_lock_t *lock, ulint pass, uint8_t mode) {
-    if (pass != 0) {
-      return;
-    }
-    mine().erase_one(lock, mode);
-  }
+  void drop(rw_lock_t *lock, ulint pass, uint8_t mode);
 
-  [[nodiscard]] bool thread_has_s(std::thread::id thread,
-                                  const rw_lock_t *lock) const;
+  /** @return number of S entries of lock in all threads */
   [[nodiscard]] size_t s_count(const rw_lock_t *lock) const;
-  /** Invoke fn(thread id, file, line) for every S holder of lock.
-  fn runs under m_mutex and must not take an InnoDB latch. */
-  template <typename F>
-  void for_each_s(const rw_lock_t *lock, F &&fn) const;
-  /** File and line of one current X or SX holder, if any. */
-  [[nodiscard]] bool writer_location(const rw_lock_t *lock, const char **file,
-                                     uint16_t *line) const;
+
+  /** Invoke fn for every entry of every thread. fn runs under m_mutex and must
+  not take an InnoDB latch. */
+  void for_each_entry(const Entry_visitor &fn) const;
 
  private:
+  struct Thread_table;
+
   Rw_lock_holders() = default;
   Rw_lock_holders(const Rw_lock_holders &) = delete;
   Rw_lock_holders &operator=(const Rw_lock_holders &) = delete;
 
-  struct Thread_table {
-    struct Slot {
-      rw_lock_t *lock{};
-      const char *file{};
-      uint16_t line{};
-      uint8_t mode{};
-    };
-
-    /** Used until the first grow. Not freed. */
-    Slot inline_slots[k_min_cap]{};
-    /** Heap table after the first grow. Null while slots points at
-    inline_slots. */
-    Slot *heap{};
-    Slot *slots{inline_slots};
-    size_t cap{k_min_cap};
-    std::thread::id id{std::this_thread::get_id()};
-    Thread_table *next{};
-
-    Thread_table() = default;
-    ~Thread_table() { delete[] heap; }
-    Thread_table(const Thread_table &) = delete;
-    Thread_table &operator=(const Thread_table &) = delete;
-
-    static constexpr uint64_t k_mix = 0xb5eb6fbadd39bf9bull;
-
-    [[nodiscard]] size_t bucket(const rw_lock_t *lock) const {
-      const int shift = 64 - std::bit_width(cap - 1);
-      const auto x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(lock));
-      return static_cast<size_t>((x * k_mix) >> shift);
-    }
-
-    /** Double the table and rehash. Keeps occupancy at or below 50%. */
-    void grow();
-
-    void insert(rw_lock_t *lock, ut::Location location, uint8_t mode) {
-      /* 50% fill. Doubling then leaves the copied entries at 25%. */
-      if (n_used >= cap / 2) {
-        grow();
-      }
-      const auto h = bucket(lock);
-      for (size_t n = 0; n < cap; ++n) {
-        auto &slot = slots[(h + n) & (cap - 1)];
-        if (slot.lock != nullptr) {
-          continue;
-        }
-        slot.lock = lock;
-        slot.file = location.filename;
-        slot.line = static_cast<uint16_t>(location.line);
-        slot.mode = mode;
-        ++n_used;
-        return;
-      }
-      /* Every current holder must be recorded. A missing slot hides it from
-      deadlock detection. */
-      ut_error;
-    }
-
-    void erase_one(rw_lock_t *lock, uint8_t mode) {
-      const auto h = bucket(lock);
-      for (size_t n = 0; n < cap; ++n) {
-        auto &slot = slots[(h + n) & (cap - 1)];
-        if (slot.lock != lock || slot.mode != mode) {
-          continue;
-        }
-        slot.lock = nullptr;
-        if (n_used > 0) {
-          --n_used;
-        }
-        return;
-      }
-      /* note() recorded this acquire. Unlock on this thread must find it. */
-      ut_error;
-    }
-
-    /** Slots occupied in this thread right now. */
-    size_t n_used{};
-  };
-
+  /** @return the calling thread's table, linked on first use */
   Thread_table &mine();
 
-  void link(Thread_table *table) {
-    std::lock_guard<std::mutex> guard(m_mutex);
-    table->next = m_head;
-    m_head = table;
-  }
+  void link(Thread_table *table);
+  void unlink(Thread_table *table);
 
-  void unlink(Thread_table *table) {
-    std::lock_guard<std::mutex> guard(m_mutex);
-    Thread_table **link = &m_head;
-    while (*link != nullptr && *link != table) {
-      link = &(*link)->next;
-    }
-    if (*link != nullptr) {
-      *link = table->next;
-    }
-  }
-
-  /** fn runs under m_mutex and must not take an InnoDB latch. m_mutex is
+  /** Protects the list of tables and each table's slot array pointer. It is
   std::mutex so a wait here does not re-enter sync-array deadlock detection. */
-  template <typename F>
-  void for_each_slot(F &&fn) const {
-    std::lock_guard<std::mutex> guard(m_mutex);
-    for (auto *table = m_head; table != nullptr; table = table->next) {
-      for (size_t i = 0; i < table->cap; ++i) {
-        const auto &slot = table->slots[i];
-        if (slot.lock == nullptr) {
-          continue;
-        }
-        fn(*table, slot);
-      }
-    }
-  }
-
   mutable std::mutex m_mutex;
   Thread_table *m_head{};
 };
-
-inline bool Rw_lock_holders::thread_has_s(std::thread::id thread,
-                                          const rw_lock_t *lock) const {
-  bool found = false;
-  for_each_slot([&](const Thread_table &table, const Thread_table::Slot &slot) {
-    if (table.id == thread && slot.lock == lock && slot.mode == RW_LOCK_S) {
-      found = true;
-    }
-  });
-  return found;
-}
-
-template <typename F>
-void Rw_lock_holders::for_each_s(const rw_lock_t *lock, F &&fn) const {
-  for_each_slot([&](const Thread_table &table, const Thread_table::Slot &slot) {
-    if (slot.lock == lock && slot.mode == RW_LOCK_S) {
-      fn(table.id, slot.file, slot.line);
-    }
-  });
-}
-
-inline size_t Rw_lock_holders::s_count(const rw_lock_t *lock) const {
-  size_t n = 0;
-  for_each_slot([&](const Thread_table &, const Thread_table::Slot &slot) {
-    if (slot.lock == lock && slot.mode == RW_LOCK_S) {
-      ++n;
-    }
-  });
-  return n;
-}
-
-inline bool Rw_lock_holders::writer_location(const rw_lock_t *lock,
-                                             const char **file,
-                                             uint16_t *line) const {
-  bool found = false;
-  for_each_slot([&](const Thread_table &, const Thread_table::Slot &slot) {
-    if (found || slot.lock != lock) {
-      return;
-    }
-    if (slot.mode != RW_LOCK_X && slot.mode != RW_LOCK_SX) {
-      return;
-    }
-    *file = slot.file;
-    *line = slot.line;
-    found = true;
-  });
-  return found;
-}
 
 #include "sync0rw.ic"
 

@@ -1211,15 +1211,24 @@ struct sync_allowed_latches : public sync_check_functor_t {
   latches_t m_latches;
 };
 
+#endif /* UNIV_DBEUG */
+
 typedef ulint rw_lock_flags_t;
 
-/* Flags to specify lock types for rw_lock_own_flagged() */
+/* Flags to specify sets of rw-lock modes, see rw_lock_own_flagged() */
 enum rw_lock_flag_t {
   RW_LOCK_FLAG_S = 1 << 0,
   RW_LOCK_FLAG_X = 1 << 1,
   RW_LOCK_FLAG_SX = 1 << 2
 };
 
-#endif /* UNIV_DBEUG */
+/** @return the rw_lock_flag_t of an rw-lock mode. RW_LOCK_X_WAIT, a writer
+waiting for readers to leave, already holds the writer slot like RW_LOCK_X.
+@param[in]  mode  RW_LOCK_S, RW_LOCK_X, RW_LOCK_SX or RW_LOCK_X_WAIT */
+constexpr rw_lock_flags_t rw_lock_flag(ulint mode) {
+  return mode == RW_LOCK_S    ? RW_LOCK_FLAG_S
+         : mode == RW_LOCK_SX ? RW_LOCK_FLAG_SX
+                              : RW_LOCK_FLAG_X;
+}
 
 #endif /* sync0types_h */
