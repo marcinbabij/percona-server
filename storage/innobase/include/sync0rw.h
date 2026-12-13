@@ -423,6 +423,9 @@ struct rw_lock_t
   stored here; they live in the per-thread slot list. */
   std::atomic<std::thread::id> writer_thread;
 
+  /** Diagnostic: unused, keeps the norwhash rw_lock_t layout. */
+  Atomic_xor_of_thread_id pad_reader_thread;
+
   /** Used by sync0arr.cc for thread queueing */
   os_event_t event;
 
@@ -433,8 +436,14 @@ struct rw_lock_t
   /** Location where lock created */
   ut::Location clocation;
 
+  const char *pad_last_s_file_name;
+  const char *pad_last_x_file_name;
+
   /** If 1 then the rw-lock is a block lock */
   bool is_block_lock;
+
+  uint16_t pad_last_s_line;
+  uint16_t pad_last_x_line;
 
   /** Count of os_waits. May not be accurate */
   uint32_t count_os_wait;
