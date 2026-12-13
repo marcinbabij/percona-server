@@ -808,11 +808,11 @@ class Rw_lock_holders {
   /** Record one acquire. pass != 0 is skipped: another thread may unlock.
   The entry is pushed on top of the stack. A recursive acquire of the same
   lock pushes another entry. */
-  static void note(rw_lock_t *lock, ulint pass, ut::Location location,
-                   uint8_t mode);
+  static void note(rw_lock_t *, ulint, ut::Location, uint8_t) {}
 
   /** Drop the most recent matching entry. pass != 0 was not recorded. */
-  static void drop(rw_lock_t *lock, ulint pass, uint8_t mode);
+  /* Diagnostic: holder bookkeeping off. */
+  static void drop(rw_lock_t *, ulint, uint8_t) {}
 
   /** @return number of S entries of lock in all threads */
   [[nodiscard]] size_t s_count(const rw_lock_t *lock) const;

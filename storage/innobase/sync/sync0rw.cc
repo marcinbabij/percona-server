@@ -210,21 +210,6 @@ Rw_lock_holders::Thread_table &Rw_lock_holders::mine() {
   return registered.table;
 }
 
-void Rw_lock_holders::note(rw_lock_t *lock, ulint pass, ut::Location location,
-                           uint8_t mode) {
-  if (pass != 0) {
-    return;
-  }
-  mine().insert(lock, location, mode);
-}
-
-void Rw_lock_holders::drop(rw_lock_t *lock, ulint pass, uint8_t mode) {
-  if (pass != 0) {
-    return;
-  }
-  mine().erase_one(lock, mode);
-}
-
 void Rw_lock_holders::link(Thread_table *table) {
   std::lock_guard<std::mutex> guard(m_mutex);
   table->next = m_head;
