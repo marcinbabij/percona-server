@@ -510,6 +510,21 @@ struct TTASEventMutex {
                          const char *filename, uint32_t line) UNIV_NOTHROW {
     uint32_t n_spins = 0;
     uint32_t n_waits = 0;
+    /* Transaction start and commit contend on this one mutex. Space out
+    retries so fewer waiters poll its cache line and enter the wait array.
+    Keep nondefault spin settings and the no-spin path unchanged. */
+    if (m_policy.get_id() == LATCH_ID_TRX_SYS && max_spins == 30 &&
+        max_delay == 6 && ut::spin_wait_pause_multiplier == 50) {
+      /* Most short conflicts can clear before a long pause is useful. */
+      if (is_free(2, max_delay, n_spins) && try_lock()) {
+        m_policy.add(n_spins, 0);
+        return;
+      }
+
+      max_spins = 12;
+      max_delay = 24;
+    }
+
     const uint32_t step = max_spins;
 
     for (;;) {
