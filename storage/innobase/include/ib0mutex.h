@@ -510,7 +510,7 @@ struct TTASEventMutex {
                          const char *filename, uint32_t line) UNIV_NOTHROW {
     uint32_t n_spins = 0;
     uint32_t n_waits = 0;
-    const uint32_t step = max_spins;
+    uint32_t step = max_spins;
 
     for (;;) {
       /* If the lock was free then try and acquire it. */
@@ -523,6 +523,15 @@ struct TTASEventMutex {
         }
 
       } else {
+        /* Leave the first spin group alone. If a TRX_SYS waiter needs
+        another attempt after yielding, poll less often at defaults to
+        reduce competition for the owner word. */
+        if (n_waits == 0 && m_policy.get_id() == LATCH_ID_TRX_SYS &&
+            step == 30 && max_delay == 6 &&
+            ut::spin_wait_pause_multiplier == 50) {
+          step = 12;
+          max_delay = 24;
+        }
         max_spins = n_spins + step;
       }
 
