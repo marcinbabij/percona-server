@@ -1898,6 +1898,69 @@ static void trx_erase_lists(trx_t *trx) {
   DEBUG_SYNC_C("after_trx_erase_lists");
 }
 
+/** Remove ordinary writers together. Every list update still holds
+trx_sys->mutex. The caller retains the transaction until completion.
+@param[in,out] trx  Active writer without a read view */
+static void trx_erase_batch(trx_t *trx) {
+  struct Request {
+    trx_t *trx;
+    Request *next{};
+    std::atomic<bool> done{false};
+  };
+  alignas(ut::INNODB_CACHE_LINE_SIZE) static std::atomic<Request *> pending{};
+  Request mine{trx};
+
+  if (mutex_enter_nowait(&trx_sys->mutex) == 0) {
+    trx_erase_lists(trx);
+  } else {
+    auto *prev = pending.load(std::memory_order_relaxed);
+    do {
+      mine.next = prev;
+    } while (!pending.compare_exchange_weak(prev, &mine,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_relaxed));
+
+    /* Someone is already trying to enter. Wait briefly on a private
+    flag, then use the normal InnoDB lock and wait-array path. */
+    if (prev != nullptr) {
+      const auto spins = srv_n_spin_wait_rounds;
+      for (uint32_t i = 0; i < spins; ++i) {
+        if (mine.done.load(std::memory_order_acquire)) return;
+        ut_delay(ut::random_from_interval_fast(0, srv_spin_wait_delay));
+      }
+      std::this_thread::yield();
+      if (mine.done.load(std::memory_order_acquire)) return;
+    }
+    trx_sys_mutex_enter();
+  }
+
+  /* Take a finite batch. Only a thread holding TRX_SYS detaches it.
+  A fallback acquirer may find its own request already completed. */
+  if (pending.load(std::memory_order_relaxed) != nullptr) {
+    auto *request = pending.exchange(nullptr, std::memory_order_acquire);
+    while (request != nullptr) {
+      auto *next = request->next;
+      trx_erase_lists(request->trx);
+      /* The submitting thread can reuse its stack immediately. */
+      request->done.store(true, std::memory_order_release);
+      request = next;
+    }
+  }
+  trx_sys_mutex_exit();
+}
+
+static bool trx_can_batch_removal(const trx_t *trx) {
+#ifdef ENABLED_DEBUG_SYNC
+  /* The debug sync point belongs to the calling session. */
+  if (debug_sync_C_callback_ptr != nullptr) return false;
+#endif
+  return trx->id != 0 && trx->mysql_thd != nullptr &&
+         trx->mysql_thd == current_thd && trx->read_view == nullptr &&
+         !trx->preallocated_id && !trx->read_only && !trx->internal && !trx->ddl_operation &&
+         !trx->is_recovered && trx->rsegs.m_redo.rseg != nullptr &&
+         trx->state.load(std::memory_order_relaxed) == TRX_STATE_ACTIVE;
+}
+
 static void trx_release_impl_and_expl_locks(trx_t *trx, bool serialised) {
   check_trx_state(trx);
   ut_ad(trx_state_eq(trx, TRX_STATE_ACTIVE) ||
@@ -1918,23 +1981,20 @@ static void trx_release_impl_and_expl_locks(trx_t *trx, bool serialised) {
   }
 
   if (trx_sys_latch_is_needed) {
-    trx_sys_mutex_enter();
-  }
-
-  if (trx->id > 0) {
-    /* For consistent snapshot, we need to remove current
-    transaction from running transaction id list for mvcc
-    before doing commit and releasing locks. */
-    trx_erase_lists(trx);
-  }
-
-  if (trx_state_eq(trx, TRX_STATE_PREPARED)) {
-    ut_a(trx_sys->n_prepared_trx > 0);
-    --trx_sys->n_prepared_trx;
-  }
-
-  if (trx_sys_latch_is_needed) {
-    trx_sys_mutex_exit();
+    /* Complete removal before the state transition releases implicit locks. */
+    if (trx_can_batch_removal(trx)) {
+      trx_erase_batch(trx);
+    } else {
+      trx_sys_mutex_enter();
+      if (trx->id > 0) {
+        trx_erase_lists(trx);
+      }
+      if (trx_state_eq(trx, TRX_STATE_PREPARED)) {
+        ut_a(trx_sys->n_prepared_trx > 0);
+        --trx_sys->n_prepared_trx;
+      }
+      trx_sys_mutex_exit();
+    }
   }
 
   auto state_transition = [&]() {
