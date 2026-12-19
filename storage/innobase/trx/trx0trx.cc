@@ -1349,22 +1349,27 @@ void trx_assign_rseg_temp(trx_t *trx) {
   }
 }
 
-/** Apply a single kind of transaction-list change in a finite group.
-The owner retains its transaction until completion. Each specialization has
-its own queue so that only a starter can allocate another writer's ID. */
-template <void (*Apply)(trx_t *)>
-static void trx_sys_batch(trx_t *trx) {
+static void trx_erase_lists(trx_t *trx);
+static void trx_register_writer(trx_t *trx);
+
+/** Serve one finite group from each queue under TRX_SYS.
+Only eligible writers participate. Leave each transaction's shard operation
+and state transition at commit to its owner.
+@param[in,out] trx Submitting writer
+@param[in] start True for registration, false for active-list removal */
+static void trx_sys_batch(trx_t *trx, bool start) {
   struct Request {
     trx_t *trx;
     Request *next{};
     std::atomic<bool> done{false};
   };
-  alignas(ut::INNODB_CACHE_LINE_SIZE) static std::atomic<Request *> pending{};
+  alignas(ut::INNODB_CACHE_LINE_SIZE) static std::atomic<Request *> starts{};
+  alignas(ut::INNODB_CACHE_LINE_SIZE) static std::atomic<Request *> commits{};
+  auto &pending = start ? starts : commits;
   Request mine{trx};
 
-  if (mutex_enter_nowait(&trx_sys->mutex) == 0) {
-    Apply(trx);
-  } else {
+  const bool immediate = mutex_enter_nowait(&trx_sys->mutex) == 0;
+  if (!immediate) {
     mine.next = pending.load(std::memory_order_relaxed);
     while (!pending.compare_exchange_weak(mine.next, &mine,
                                            std::memory_order_acq_rel)) {
@@ -1382,17 +1387,25 @@ static void trx_sys_batch(trx_t *trx) {
     trx_sys_mutex_enter();
   }
 
-  /* Only the mutex owner detaches requests. Take one finite group. */
-  if (pending.load(std::memory_order_relaxed) != nullptr) {
-    auto *request = pending.exchange(nullptr, std::memory_order_acquire);
+  auto drain = [&](auto &queue, auto apply) {
+    if (immediate && &queue == &pending) {
+      apply(trx);
+    }
+    if (queue.load(std::memory_order_relaxed) == nullptr) return;
+
+    auto *request = queue.exchange(nullptr, std::memory_order_acquire);
     while (request != nullptr) {
       auto *next = request->next;
-      Apply(request->trx);
-      /* The caller can reuse its stack as soon as it sees completion. */
+      apply(request->trx);
+      /* The owner can reuse its stack as soon as it sees completion. */
       request->done.store(true, std::memory_order_release);
       request = next;
     }
-  }
+  };
+
+  /* Remove old IDs before appending new ones to shorten the shifts. */
+  drain(commits, trx_erase_lists);
+  drain(starts, trx_register_writer);
   trx_sys_mutex_exit();
 }
 
@@ -1526,7 +1539,7 @@ static void trx_start_low(
     DEBUG_SYNC_C("trx_sys_before_assign_id");
 
     if (trx_can_batch(trx)) {
-      trx_sys_batch<trx_register_writer>(trx);
+      trx_sys_batch(trx, true);
     } else {
       trx_sys_mutex_enter();
       trx_register_writer(trx);
@@ -1985,7 +1998,7 @@ static void trx_release_impl_and_expl_locks(trx_t *trx, bool serialised) {
   Keep their original admission order to limit rollback-segment contention. */
   if (!serialised && trx->id != 0 && trx_can_batch(trx) &&
       trx->state.load(std::memory_order_relaxed) == TRX_STATE_ACTIVE) {
-    trx_sys_batch<trx_erase_lists>(trx);
+    trx_sys_batch(trx, false);
   } else if (trx_sys_latch_is_needed) {
     trx_sys_mutex_enter();
     if (trx->id > 0) {
