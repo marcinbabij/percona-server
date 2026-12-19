@@ -3129,10 +3129,15 @@ static void trx_prepare(trx_t *trx) {
 
   ut_a(trx->state.load(std::memory_order_relaxed) == TRX_STATE_ACTIVE);
 
-  trx_sys_mutex_enter();
-  trx->state.store(TRX_STATE_PREPARED, std::memory_order_relaxed);
-  trx_sys->n_prepared_trx++;
-  trx_sys_mutex_exit();
+  alignas(ut::INNODB_CACHE_LINE_SIZE) static ut::Batch<trx_t *> preparations;
+  preparations.run(
+      trx_sys->mutex, trx,
+      [](trx_t *prepared) {
+        ut_ad(trx_sys_mutex_own());
+        prepared->state.store(TRX_STATE_PREPARED, std::memory_order_relaxed);
+        ++trx_sys->n_prepared_trx;
+      },
+      UT_LOCATION_HERE);
 
   /* Force isolation level to RC and release GAP locks
   for test purpose. */
