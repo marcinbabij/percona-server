@@ -77,6 +77,7 @@ The tablespace memory cache */
 #include "sql_class.h"
 #include "sync0sync.h"
 #include "trx0purge.h"
+#include "ut0batch.h"
 #else /* !UNIV_HOTBACKUP */
 #include <cstring>
 #include "srv0srv.h"
@@ -946,6 +947,21 @@ class Fil_shard {
   @param[in]    type            Marks the file as modified type == WRITE */
   void complete_io(fil_node_t *file, const IORequest &type);
 
+  /** Complete I/O from outside the shard mutex. The pending I/O pins the
+  file, and the submitter retains the request until this call returns. */
+  void finish_io(fil_node_t *file, const IORequest &type) {
+#ifndef UNIV_HOTBACKUP
+    m_completions.run(
+        m_mutex, {file, type},
+        [this](Completion entry) { complete_io(entry.file, entry.type); },
+        UT_LOCATION_HERE);
+#else
+    mutex_acquire();
+    complete_io(file, type);
+    mutex_release();
+#endif
+  }
+
   /** Prepares a file for I/O. Opens the file if it is closed. Updates the
   pending I/O's field in the file and the system appropriately. Takes the file
   off the LRU list if it is in the LRU list.
@@ -1264,6 +1280,12 @@ class Fil_shard {
   /** Mutex protecting this shard. */
 #ifndef UNIV_HOTBACKUP
   mutable ib_mutex_t m_mutex;
+
+  struct Completion {
+    fil_node_t *file;
+    const IORequest &type;
+  };
+  ut::Batch<Completion> m_completions;
 #else
   mutable meb::Mutex m_mutex;
 #endif /* !UNIV_HOTBACKUP */
@@ -7963,11 +7985,7 @@ dberr_t Fil_shard::do_io(const IORequest &type, bool sync,
     /* The i/o operation is already completed when we return from
     os_aio: */
 
-    mutex_acquire();
-
-    complete_io(file, req_type);
-
-    mutex_release();
+    finish_io(file, req_type);
 
     ut_ad(fil_validate_skip());
   }
@@ -8005,11 +8023,7 @@ void fil_aio_wait(ulint segment) {
 
   auto shard = fil_system->shard_by_id(file->space->id);
 
-  shard->mutex_acquire();
-
-  shard->complete_io(file, type);
-
-  shard->mutex_release();
+  shard->finish_io(file, type);
 
   ut_ad(fil_validate_skip());
 
