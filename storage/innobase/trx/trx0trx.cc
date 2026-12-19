@@ -1156,7 +1156,7 @@ void trx_lists_init_at_db_start(void) {
   }
 }
 
-/** Get next redo rollback segment in round-robin fashion.
+/** Choose a redo rollback segment with a round-robin first choice.
 While InnoDB is running in multi-threaded mode, the vectors of undo
 tablespaces and rsegs do not shrink.  So they do not need protection
 to get a pointer to an rseg.
@@ -1216,7 +1216,7 @@ static trx_rseg_t *get_next_redo_rseg_from_undo_spaces() {
     ut_ad(target_rollback_segments <= undo_space->rsegs()->size());
 
     /* Check again with a shared lock. */
-    rseg = undo_space->get_active(rseg_slot);
+    rseg = undo_space->get_active(rseg_slot, target_rollback_segments);
     if (rseg == nullptr) {
       continue;
     }

@@ -462,7 +462,8 @@ class Rsegs {
   m_rsegs:   x for adding elements, s for scanning, size etc.
   m_active:  x for modification, s for read
   each trx_rseg_t::trx_ref_count within m_rsegs
-             s and atomic increment for modification, x for read */
+             s and atomic increment for pinning, x for a stable count.
+             Under s, relaxed snapshots are only hints for selection. */
   rw_lock_t *m_latch;
 
   /* The four states of an undo tablespace.

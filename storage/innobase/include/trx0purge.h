@@ -43,6 +43,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "trx0types.h"
 #include "univ.i"
 #include "usr0sess.h"
+#include "ut0rnd.h"
 #ifdef UNIV_HOTBACKUP
 #include "trx0sys.h"
 #endif /* UNIV_HOTBACKUP */
@@ -515,19 +516,30 @@ struct Tablespace {
     return (m_rsegs->is_active());
   }
 
-  /** Return the rseg at the requested rseg slot if the undo space is active.
-  @param[in] slot   The slot of the rseg.  1 to 127
-  @return Rseg pointer of nullptr if the space is not active. */
-  trx_rseg_t *get_active(ulint slot) {
+  /** Pin a segment in an active undo space. Prefer the round-robin
+  slot, sampling one alternative if that slot is in use.
+  @param[in] slot   zero-based preferred position
+  @param[in] count  number of configured segments at selection time
+  @return pinned segment, or nullptr if the space is inactive */
+  trx_rseg_t *get_active(size_t slot, size_t count) {
     m_rsegs->s_lock();
     if (!m_rsegs->is_active()) {
       m_rsegs->s_unlock();
       return (nullptr);
     }
 
-    /* Mark the chosen rseg so that it will not be selected
-    for UNDO truncation. */
-    trx_rseg_t *rseg = m_rsegs->at(slot);
+    ut_ad(slot < count && count <= m_rsegs->size());
+    auto *rseg = m_rsegs->at(slot);
+    const auto users = rseg->trx_ref_count.load(std::memory_order_relaxed);
+    if (users != 0 && count > 1) {
+      const auto other = ut::random_from_interval(0, count - 2);
+      auto *candidate = m_rsegs->at(other < slot ? other : other + 1);
+      if (candidate->trx_ref_count.load(std::memory_order_relaxed) < users) {
+        rseg = candidate;
+      }
+    }
+
+    /* Only the pin, acquired under the space latch, prevents truncation. */
     rseg->trx_ref_count++;
 
     m_rsegs->s_unlock();
