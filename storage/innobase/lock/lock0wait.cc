@@ -46,6 +46,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "row0mysql.h"
 #include "srv0mon.h"
 #include "srv0start.h"
+#include "ut0batch.h"
 
 #include "my_dbug.h"
 
@@ -80,8 +81,8 @@ static void lock_wait_table_print(void) {
   }
 }
 
-/** Release a slot in the lock_sys_t::waiting_threads. Adjust the array last
- pointer if there are empty slots towards the end of the table. */
+/** Release a waiting thread slot and trim empty slots at the end.
+The caller must hold lock_sys->wait_mutex. */
 static void lock_wait_table_release_slot(
     srv_slot_t *slot) /*!< in: slot to release */
 {
@@ -89,7 +90,7 @@ static void lock_wait_table_release_slot(
   srv_slot_t *upper = lock_sys->waiting_threads + srv_max_n_threads;
 #endif /* UNIV_DEBUG */
 
-  lock_wait_mutex_enter();
+  ut_ad(lock_wait_mutex_own());
   /* We omit trx_mutex_enter and a lock_sys latches here, because we are only
   going to touch thr->slot, which is a member used only by lock0wait.cc and is
   sufficiently protected by lock_wait_mutex. Yes, there are readers who read
@@ -114,25 +115,17 @@ static void lock_wait_table_release_slot(
   slot->thr = nullptr;
   slot->in_use = false;
 
-  /* Scan backwards and adjust the last free slot pointer. */
-  for (slot = lock_sys->last_slot;
-       slot > lock_sys->waiting_threads && !slot->in_use; --slot) {
-    /* No op */
+  /* last_slot is exclusive and can point one past a full array. */
+  auto &end = lock_sys->last_slot;
+  ut_ad(slot < end);
+  if (slot + 1 == end) {
+    do {
+      --end;
+    } while (end > lock_sys->waiting_threads && !end[-1].in_use);
   }
-
-  /* Either the array is empty or the last scanned slot is in use. */
-  ut_ad(slot->in_use || slot == lock_sys->waiting_threads);
-
-  lock_sys->last_slot = slot + 1;
-
-  /* The last slot is either outside of the array boundary or it's
-  on an empty slot. */
-  ut_ad(lock_sys->last_slot == upper || !lock_sys->last_slot->in_use);
-
-  ut_ad(lock_sys->last_slot >= lock_sys->waiting_threads);
-  ut_ad(lock_sys->last_slot <= upper);
-
-  lock_wait_mutex_exit();
+  ut_ad(end == upper || !end->in_use);
+  ut_ad(end >= lock_sys->waiting_threads);
+  ut_ad(end <= upper);
 }
 
 /** Counts number of calls to lock_wait_table_reserve_slot.
@@ -387,7 +380,9 @@ void lock_wait_suspend_thread(que_thr_t *thr) {
 
   /* Release the slot for others to use */
   const auto start_time = slot->suspend_time;
-  lock_wait_table_release_slot(slot);
+  alignas(ut::INNODB_CACHE_LINE_SIZE) static ut::Batch<srv_slot_t *> releases;
+  releases.run(lock_sys->wait_mutex, slot, lock_wait_table_release_slot,
+               UT_LOCATION_HERE);
 
   if (thr->lock_state == QUE_THR_LOCK_ROW) {
     const auto diff_time = std::chrono::steady_clock::now() - start_time;

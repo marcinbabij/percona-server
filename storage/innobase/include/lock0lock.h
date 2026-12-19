@@ -1099,7 +1099,7 @@ struct lock_sys_t {
   Protected by the lock_sys->wait_mutex. */
   srv_slot_t *waiting_threads;
 
-  /** The highest slot ever used in the waiting_threads array.
+  /** One past the last occupied slot, or waiting_threads if empty.
   Protected by lock_sys->wait_mutex. */
   srv_slot_t *last_slot;
 
