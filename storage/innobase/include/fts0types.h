@@ -40,6 +40,9 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "pars0pars.h"
 #include "que0types.h"
 #include "univ.i"
+#ifndef UNIV_HOTBACKUP
+#include "ut0batch.h"
+#endif
 #include "ut0byte.h"
 #include "ut0rbt.h"
 
@@ -153,6 +156,9 @@ struct fts_cache_t {
   rw_lock_t lock; /*!< lock protecting all access to the
                   memory buffer. FIXME: this needs to
                   be our new upgrade-capable rw-lock */
+
+  struct Addition;
+  ut::Batch<Addition *> additions;
 
   rw_lock_t init_lock; /*!< lock used for the cache
                        initialization, it has different

@@ -540,6 +540,7 @@ fts_cache_t *fts_cache_create(
 
   cache = static_cast<fts_cache_t *>(mem_heap_zalloc(heap, sizeof(*cache)));
 
+  new (&cache->additions) decltype(cache->additions){};
   cache->cache_heap = heap;
 
   rw_lock_create(fts_cache_rw_lock_key, &cache->lock, LATCH_ID_FTS_CACHE);
@@ -1203,6 +1204,15 @@ void fts_cache_node_add_positions(
   ++node->doc_count;
 }
 
+/** Tokens remain owned by the submitting thread until the merge returns. */
+struct fts_cache_t::Addition {
+  fts_index_cache_t *index;
+  doc_id_t id;
+  ib_rbt_t *tokens;
+  bool retry{false};
+  bool need_sync{false};
+};
+
 /** Add document to the cache. */
 static void fts_cache_add_doc(
     fts_cache_t *cache,             /*!< in: cache */
@@ -1270,6 +1280,42 @@ static void fts_cache_add_doc(
   if (doc_id > cache->sync->max_doc_id) {
     cache->sync->max_doc_id = doc_id;
   }
+}
+
+/** Merge pre-tokenized documents under the cache X-latch. Loading
+stopwords can start a transaction and must stay on the original thread.
+@return whether the caller should request a cache sync */
+static bool fts_merge_doc(dict_table_t *table, fts_cache_t::Addition entry) {
+  auto *cache = table->fts->cache;
+  const auto merge = [cache](fts_cache_t::Addition *doc) {
+    fts_cache_add_doc(cache, doc->index, doc->id, doc->tokens);
+    if ((cache->total_size - cache->total_size_before_sync >
+             fts_max_cache_size / 10 ||
+         fts_need_sync) &&
+        !cache->sync->in_progress) {
+      doc->need_sync = true;
+      cache->total_size_before_sync = cache->total_size;
+    }
+  };
+  cache->additions.run_x(
+      cache->lock, &entry,
+      [&](fts_cache_t::Addition *doc) {
+        if (cache->stopword_info.status & STOPWORD_NOT_INIT) {
+          doc->retry = true;
+        } else {
+          merge(doc);
+        }
+      },
+      UT_LOCATION_HERE);
+  if (entry.retry) {
+    rw_lock_x_lock(&cache->lock, UT_LOCATION_HERE);
+    auto guard = create_scope_guard([&] { rw_lock_x_unlock(&cache->lock); });
+    if (cache->stopword_info.status & STOPWORD_NOT_INIT) {
+      fts_load_stopword(table, nullptr, nullptr, nullptr, true, true);
+    }
+    merge(&entry);
+  }
+  return entry.need_sync;
 }
 
 /** Drop FTS AUX table DD table objects in vector
@@ -3727,25 +3773,8 @@ static ulint fts_add_doc_by_id(fts_trx_table_t *ftt, doc_id_t doc_id,
         mtr_commit(&mtr);
 
         DEBUG_SYNC_C("fts_instrument_sync_cache_wait");
-        rw_lock_x_lock(&table->fts->cache->lock, UT_LOCATION_HERE);
-
-        if (table->fts->cache->stopword_info.status & STOPWORD_NOT_INIT) {
-          fts_load_stopword(table, nullptr, nullptr, nullptr, true, true);
-        }
-
-        fts_cache_add_doc(table->fts->cache, get_doc->index_cache, doc_id,
-                          doc.tokens);
-
-        bool need_sync = false;
-        if ((cache->total_size - cache->total_size_before_sync >
-                 fts_max_cache_size / 10 ||
-             fts_need_sync) &&
-            !cache->sync->in_progress) {
-          need_sync = true;
-          cache->total_size_before_sync = cache->total_size;
-        }
-
-        rw_lock_x_unlock(&table->fts->cache->lock);
+        const bool need_sync =
+            fts_merge_doc(table, {get_doc->index_cache, doc_id, doc.tokens});
 
         DBUG_EXECUTE_IF("fts_instrument_sync_cache_wait", {
           ut_a(srv_fatal_semaphore_wait_extend.load() == 0);
