@@ -1350,6 +1350,57 @@ void trx_assign_rseg_temp(trx_t *trx) {
   }
 }
 
+/** Delegate only ordinary foreground operations. Thread-specific debug
+sync points in the transaction ID allocator must run on their own THD. */
+static bool trx_can_delegate(const trx_t *trx) {
+#ifdef ENABLED_DEBUG_SYNC
+  if (debug_sync_C_callback_ptr != nullptr) return false;
+#endif
+  return trx->mysql_thd != nullptr && trx->mysql_thd == current_thd &&
+         !trx->read_only && !trx->internal && !trx->ddl_operation &&
+         !trx->is_recovered;
+}
+
+/** Publish a new writer or promote a reader. ID allocation and list
+insertion must remain indivisible with respect to read view creation. */
+static void trx_register_writer(trx_t *trx, bool promote) {
+  struct Registration {
+    trx_t *trx;
+    bool promote;
+  };
+  alignas(ut::INNODB_CACHE_LINE_SIZE) static ut::Batch<Registration> writers;
+
+  DEBUG_SYNC_C("trx_sys_before_assign_id");
+  const auto publish = [](Registration entry) {
+    auto *writer = entry.trx;
+    /* A concurrent snapshot clone may preallocate the donor's ID.
+    Inspect it only here, after acquiring trx_sys->mutex. */
+    trx_assign_id_for_rw(writer);
+    ut_ad(writer->rsegs.m_redo.rseg != nullptr || srv_read_only_mode ||
+          srv_force_recovery >= SRV_FORCE_NO_TRX_UNDO);
+
+    if (entry.promote && MVCC::is_view_active(writer->read_view) &&
+        !writer->read_view->is_cloned()) {
+      MVCC::set_view_creator_trx_id(writer->read_view, writer->id);
+    }
+    trx_add_to_rw_trx_list(writer);
+    if (!entry.promote) {
+      writer->state.store(TRX_STATE_ACTIVE, std::memory_order_relaxed);
+      ut_ad(trx_sys_validate_trx_list());
+    }
+  };
+
+  if (trx_can_delegate(trx)) {
+    writers.run(trx_sys->mutex, {trx, promote}, publish, UT_LOCATION_HERE);
+  } else {
+    IB_mutex_guard guard(&trx_sys->mutex, UT_LOCATION_HERE);
+    publish({trx, promote});
+  }
+
+  /* Keep the shard latch out of the trx_sys critical section. */
+  trx_sys_rw_trx_add(trx);
+}
+
 /** Starts a transaction. */
 static void trx_start_low(
     trx_t *trx,      /*!< in: transaction */
@@ -1452,26 +1503,7 @@ static void trx_start_low(
       (trx->mysql_thd == nullptr || read_write || trx->ddl_operation)) {
     trx_assign_rseg_durable(trx);
 
-    /* Temporary rseg is assigned only if the transaction
-    updates a temporary table */
-    DEBUG_SYNC_C("trx_sys_before_assign_id");
-
-    trx_sys_mutex_enter();
-
-    trx_assign_id_for_rw(trx);
-
-    ut_ad(trx->rsegs.m_redo.rseg != nullptr || srv_read_only_mode ||
-          srv_force_recovery >= SRV_FORCE_NO_TRX_UNDO);
-
-    trx_add_to_rw_trx_list(trx);
-
-    trx->state.store(TRX_STATE_ACTIVE, std::memory_order_relaxed);
-
-    ut_ad(trx_sys_validate_trx_list());
-
-    trx_sys_mutex_exit();
-
-    trx_sys_rw_trx_add(trx);
+    trx_register_writer(trx, false);
 
   } else {
     trx->id = 0;
@@ -1902,14 +1934,8 @@ static void trx_erase_lists(trx_t *trx) {
 alignas(ut::INNODB_CACHE_LINE_SIZE) static ut::Batch<trx_t *> trx_removals;
 
 static bool trx_can_batch_removal(const trx_t *trx) {
-#ifdef ENABLED_DEBUG_SYNC
-  /* The debug sync point belongs to the calling session. */
-  if (debug_sync_C_callback_ptr != nullptr) return false;
-#endif
-  return trx->id != 0 && trx->mysql_thd != nullptr &&
-         trx->mysql_thd == current_thd && trx->read_view == nullptr &&
-         !trx->preallocated_id && !trx->read_only && !trx->internal && !trx->ddl_operation &&
-         !trx->is_recovered && trx->rsegs.m_redo.rseg != nullptr &&
+  return trx->id != 0 && trx->read_view == nullptr && trx_can_delegate(trx) &&
+         !trx->preallocated_id && trx->rsegs.m_redo.rseg != nullptr &&
          trx->state.load(std::memory_order_relaxed) == TRX_STATE_ACTIVE;
 }
 
@@ -3536,21 +3562,7 @@ void trx_set_rw_mode(trx_t *trx) /*!< in/out: transaction that is RW */
 
   ut_ad(trx->rsegs.m_redo.rseg != nullptr);
 
-  DEBUG_SYNC_C("trx_sys_before_assign_id");
-
-  trx_sys_mutex_enter();
-
-  trx_assign_id_for_rw(trx);
-
-  /* So that we can see our own changes unless our view is a clone */
-  if (MVCC::is_view_active(trx->read_view) && !trx->read_view->is_cloned()) {
-    MVCC::set_view_creator_trx_id(trx->read_view, trx->id);
-  }
-  trx_add_to_rw_trx_list(trx);
-
-  trx_sys_mutex_exit();
-
-  trx_sys_rw_trx_add(trx);
+  trx_register_writer(trx, true);
 }
 
 void trx_kill_blocking(trx_t *trx) {
