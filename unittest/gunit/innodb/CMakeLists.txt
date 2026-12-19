@@ -48,6 +48,7 @@ SET(TESTS
   rem0rec
   srv0conc
   sync0rw
+  ut0batch
   ut0bitset
   ut0crc32
   ut0lock_free_hash
