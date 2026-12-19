@@ -59,8 +59,10 @@ this program; if not, write to the Free Software Foundation, Inc.,
 @param[in]  log             redo log
 @param[in]  lsn             lsn to wait for
 @param[in]  flush_to_disk   true: wait until it is flushed
+@param[in]  from_commit     foreground commit eligible for delegation
 @return statistics about waiting inside */
-Wait_stats log_write_up_to(log_t &log, lsn_t lsn, bool flush_to_disk);
+Wait_stats log_write_up_to(log_t &log, lsn_t lsn, bool flush_to_disk,
+                           bool from_commit = false);
 
 /** Total number of redo log flushes (fsyncs) that have been started since
 the redo log system (log_sys) became initialized (@see log_sys_init).

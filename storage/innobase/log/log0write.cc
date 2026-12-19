@@ -98,6 +98,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
 #include "srv0srv.h"
 
 /* ut_uint64_align_down */
+#include "ut0batch.h"
 #include "ut0byte.h"
 
 // clang-format off
@@ -943,10 +944,12 @@ static Wait_stats log_wait_for_flush(const log_t &log, lsn_t lsn,
 @param[in]      log             redo log
 @param[in]      end_lsn         lsn to write for
 @param[in]      flush_to_disk   whether the written log should also be flushed
+@param[in]      from_commit     foreground commit eligible for delegation
 @param[in,out]  interrupted     if true, was interrupted, needs retry
 @return statistics about waiting inside */
 static Wait_stats log_self_write_up_to(log_t &log, lsn_t end_lsn,
-                                       bool flush_to_disk, bool *interrupted) {
+                                       bool flush_to_disk, bool from_commit,
+                                       bool *interrupted) {
   ut_ad(!mutex_own(&(log.writer_mutex)));
 
   uint32_t waits = 0;
@@ -998,6 +1001,43 @@ static Wait_stats log_self_write_up_to(log_t &log, lsn_t end_lsn,
   /* mysql-test compatibility */
   log_sync_point("log_wait_for_flush_before_flushed_to_disk_lsn");
   log_sync_point("log_wait_for_flush_before_wait");
+
+  if (from_commit) {
+    /* Publish only ready targets. A writer can make progress for the
+    whole group without waiting for any submitter to finish its mtr.
+    Keep the two queues independent so writes can overlap an fsync. */
+    alignas(ut::INNODB_CACHE_LINE_SIZE) static ut::Batch<lsn_t> writes;
+    alignas(ut::INNODB_CACHE_LINE_SIZE) static ut::Batch<lsn_t> flushes;
+    if (log.write_lsn.load() < end_lsn) {
+      writes.run(
+          log.writer_mutex, end_lsn,
+          [&log](lsn_t target) {
+            if (log.writer_threads_paused.load() &&
+                log.write_lsn.load() < target) {
+              log_writer_write_buffer(log, log_buffer_ready_for_write_lsn(log));
+            }
+          },
+          UT_LOCATION_HERE);
+    }
+    if (flush_to_disk && log.write_lsn.load() >= end_lsn &&
+        log.flushed_to_disk_lsn.load() < end_lsn) {
+      flushes.run(
+          log.flusher_mutex, end_lsn,
+          [&log](lsn_t target) {
+            if (log.writer_threads_paused.load() &&
+                log.flushed_to_disk_lsn.load() < target) {
+              log_flush_low(log);
+            }
+          },
+          UT_LOCATION_HERE);
+    }
+    /* A file boundary, checkpoint limit or mode change can leave
+    requests incomplete. Only the requested watermark proves success. */
+    if ((flush_to_disk ? log.flushed_to_disk_lsn : log.write_lsn).load() >=
+        end_lsn) {
+      return Wait_stats{waits};
+    }
+  }
 
   log_writer_mutex_enter(log);
 
@@ -1083,7 +1123,8 @@ static Wait_stats log_self_write_up_to(log_t &log, lsn_t end_lsn,
   return Wait_stats{waits};
 }
 
-Wait_stats log_write_up_to(log_t &log, lsn_t end_lsn, bool flush_to_disk) {
+Wait_stats log_write_up_to(log_t &log, lsn_t end_lsn, bool flush_to_disk,
+                           bool from_commit) {
   ut_a(!srv_read_only_mode);
 
   /* If we were updating log.flushed_to_disk_lsn while parsing redo log
@@ -1135,8 +1176,8 @@ Wait_stats log_write_up_to(log_t &log, lsn_t end_lsn, bool flush_to_disk) {
 retry:
   if (log.writer_threads_paused.load(std::memory_order_acquire)) {
     /* the log writer threads are paused not to waste CPU resource. */
-    wait_stats +=
-        log_self_write_up_to(log, end_lsn, flush_to_disk, &interrupted);
+    wait_stats += log_self_write_up_to(log, end_lsn, flush_to_disk, from_commit,
+                                       &interrupted);
 
     if (UNIV_UNLIKELY(interrupted)) {
       /* the log writer threads might be working. retry. */

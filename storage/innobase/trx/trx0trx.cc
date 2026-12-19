@@ -1828,9 +1828,7 @@ static void trx_finalize_for_fts(
 
 /** If required, flushes the log to disk based on the value of
  innodb_flush_log_at_trx_commit. */
-static void trx_flush_log_if_needed_low(lsn_t lsn) /*!< in: lsn up to which logs
-                                                   are to be flushed. */
-{
+static void trx_flush_log_if_needed_low(lsn_t lsn, bool foreground) {
 #ifdef _WIN32
   bool flush = true;
 #else
@@ -1846,7 +1844,7 @@ static void trx_flush_log_if_needed_low(lsn_t lsn) /*!< in: lsn up to which logs
       [[fallthrough]];
     case 1:
       /* Write the log and optionally flush it to disk */
-      wait_stats = log_write_up_to(*log_sys, lsn, flush);
+      wait_stats = log_write_up_to(*log_sys, lsn, flush, foreground);
 
       MONITOR_INC_WAIT_STATS(MONITOR_TRX_ON_LOG_, wait_stats);
 
@@ -1871,7 +1869,7 @@ static void trx_flush_log_if_needed(lsn_t lsn, /*!< in: lsn up to which logs are
     auto wait_stats = log_write_up_to(*log_sys, lsn, true);
     MONITOR_INC_WAIT_STATS(MONITOR_TRX_ON_LOG_, wait_stats);
   } else {
-    trx_flush_log_if_needed_low(lsn);
+    trx_flush_log_if_needed_low(lsn, trx_can_delegate(trx));
   }
 
   trx->op_info = "";
