@@ -284,13 +284,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
  os_event_set() on the _flush_notifier_event_.
 
  @remarks
- Small optimization has been applied - if there was only a single log block
- flushed since the previous flush, then the log flusher thread notifies user
- threads directly (instead of notifying the log flush_notifier thread).
- Impact of the optimization turned out to be positive for some scenarios and
- negative for other, so further investigation is required. However, because
- the change seems to make sense from logical point of view, it has been
- preserved.
+ For advances spanning at most two blocks, the flusher signals user
+ events directly. Larger advances wake the flush notifier.
 
  If the log flusher thread detects that none of the conditions is satisfied,
  it simply waits and retries the checks. After initial spin delay, it waits
@@ -742,9 +737,7 @@ static void log_writer_write_buffer(log_t &log, lsn_t next_write_lsn);
 
 /** Executes a synchronous flush of the log files (doing fsyncs).
 Advances log.flushed_to_disk_lsn and notifies log flush_notifier thread.
-Note: if only a single log block was flushed to disk, user threads
-waiting for lsns within the block are notified directly from here,
-and log flush_notifier thread is not notified! (optimization)
+Advances spanning one or two blocks notify waiters directly.
 @param[in,out]  log   redo log */
 static void log_flush_low(log_t &log);
 
@@ -780,6 +773,18 @@ static inline size_t log_compute_wait_event_slot(lsn_t lsn, size_t events_n) {
   blocks). */
   return ((lsn - 1) / OS_FILE_LOG_BLOCK_SIZE) & (events_n - 1);
 }
+
+/** Use absolute block numbers. Equal ring slots can also mean that
+the writer crossed an entire event array while waiters were asleep. */
+static constexpr bool log_notify_directly(lsn_t previous, lsn_t current) {
+  return (current - 1) / OS_FILE_LOG_BLOCK_SIZE <=
+         previous / OS_FILE_LOG_BLOCK_SIZE + 1;
+}
+
+static_assert(log_notify_directly(OS_FILE_LOG_BLOCK_SIZE - 1,
+                                  2 * OS_FILE_LOG_BLOCK_SIZE));
+static_assert(!log_notify_directly(OS_FILE_LOG_BLOCK_SIZE - 1,
+                                   2 * OS_FILE_LOG_BLOCK_SIZE + 1));
 
 /** Computes index of a slot (in array of "wait events"), which should
 be used when waiting in log.write_events (for redo written up to lsn).
@@ -1670,9 +1675,12 @@ static inline void notify_about_advanced_write_lsn(log_t &log,
 
     const auto last_slot = log_compute_write_event_slot(log, new_write_lsn);
 
-    if (first_slot == last_slot) {
+    if (log_notify_directly(old_write_lsn, new_write_lsn)) {
       log_sync_point("log_write_before_users_notify");
       os_event_set(log.write_events[first_slot]);
+      if (first_slot != last_slot) {
+        os_event_set(log.write_events[last_slot]);
+      }
     } else {
       log_sync_point("log_write_before_notifier_notify");
       os_event_set(log.write_notifier_event);
@@ -2554,9 +2562,12 @@ static void log_flush_low(log_t &log) {
 
     const auto last_slot = log_compute_flush_event_slot(log, flush_up_to_lsn);
 
-    if (first_slot == last_slot) {
+    if (log_notify_directly(last_flush_lsn, flush_up_to_lsn)) {
       log_sync_point("log_flush_before_users_notify");
       os_event_set(log.flush_events[first_slot]);
+      if (first_slot != last_slot) {
+        os_event_set(log.flush_events[last_slot]);
+      }
     } else {
       log_sync_point("log_flush_before_notifier_notify");
       os_event_set(log.flush_notifier_event);
