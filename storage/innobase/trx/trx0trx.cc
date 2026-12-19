@@ -1898,6 +1898,33 @@ static void trx_erase_lists(trx_t *trx) {
   DEBUG_SYNC_C("after_trx_erase_lists");
 }
 
+/** Remove eligible writers in ascending ID order. Each survivor after
+the first gap moves once. Only callers without a read view may delegate. */
+static void trx_erase_group(trx_t **first, trx_t **last) {
+  ut_ad(trx_sys_mutex_own());
+  ut_ad(first != last);
+  std::sort(first, last, [](const trx_t *a, const trx_t *b) {
+    return a->id < b->id;
+  });
+
+  auto &ids = trx_sys->rw_trx_ids;
+  auto src = std::lower_bound(ids.begin(), ids.end(), (*first)->id);
+  auto dst = src;
+  for (; first != last; ++first) {
+    auto *trx = *first;
+    ut_ad(trx->id > 0 && !trx->read_only && trx->read_view == nullptr);
+    ut_ad(trx->rsegs.m_redo.rseg != nullptr);
+    while (src != ids.end() && *src < trx->id) {
+      *dst++ = *src++;
+    }
+    ut_ad(src != ids.end() && *src == trx->id);
+    ++src;
+    trx_remove_from_rw_trx_list(trx);
+  }
+  ids.erase(std::copy(src, ids.end(), dst), ids.end());
+  ut_ad(trx_sys_validate_trx_list());
+}
+
 /** Remove an eligible writer from the active lists before releasing locks.
 The owner retains its transaction and request until removal completes. */
 static void trx_erase_batch(trx_t *trx) {
@@ -1909,9 +1936,8 @@ static void trx_erase_batch(trx_t *trx) {
   alignas(ut::INNODB_CACHE_LINE_SIZE) static std::atomic<Request *> pending{};
   Request mine{trx};
 
-  if (mutex_enter_nowait(&trx_sys->mutex) == 0) {
-    trx_erase_lists(trx);
-  } else {
+  const bool immediate = mutex_enter_nowait(&trx_sys->mutex) == 0;
+  if (!immediate) {
     mine.next = pending.load(std::memory_order_relaxed);
     while (!pending.compare_exchange_weak(mine.next, &mine,
                                            std::memory_order_acq_rel)) {
@@ -1929,15 +1955,35 @@ static void trx_erase_batch(trx_t *trx) {
     trx_sys_mutex_enter();
   }
 
-  /* Only the mutex owner detaches requests. Take one finite group. */
-  if (pending.load(std::memory_order_relaxed) != nullptr) {
-    auto *request = pending.exchange(nullptr, std::memory_order_acquire);
-    while (request != nullptr) {
-      auto *next = request->next;
-      trx_erase_lists(request->trx);
-      /* The caller can reuse its stack as soon as it sees completion. */
-      request->done.store(true, std::memory_order_release);
-      request = next;
+  auto *head = pending.load(std::memory_order_relaxed) == nullptr
+                   ? nullptr
+                   : pending.exchange(nullptr, std::memory_order_acquire);
+  if (immediate) {
+    mine.next = head;
+    head = &mine;
+  }
+  while (head != nullptr) {
+    /* Bound stack space, not the number served. Only groups larger than
+    this array require a second pass over the surviving IDs. */
+    trx_t *items[16];
+    size_t n = 0;
+    auto *end = head;
+    do {
+      items[n++] = end->trx;
+      end = end->next;
+    } while (end != nullptr && n < std::size(items));
+
+    if (n == 1) {
+      trx_erase_lists(*items);
+    } else {
+      trx_erase_group(items, items + n);
+    }
+
+    /* Publish only after all ID and list changes in the group. */
+    while (head != end) {
+      auto *next = head->next;
+      head->done.store(true, std::memory_order_release);
+      head = next;
     }
   }
   trx_sys_mutex_exit();
