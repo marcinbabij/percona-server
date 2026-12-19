@@ -37,6 +37,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "srv0srv.h"
 #include "trx0sys.h"
+#include "ut0batch.h"
 
 /*
 -------------------------------------------------------------------------------
@@ -225,20 +226,13 @@ void ReadView::ids_t::reserve(ulint n) {
     n = MIN_TRX_IDS;
   }
 
-  value_type *p = m_ptr;
-
-  m_ptr =
-      ut::new_arr_withkey<value_type>(UT_NEW_THIS_FILE_PSI_KEY, ut::Count{n});
-
-  m_reserved = n;
-
-  ut_ad(size() < capacity());
-
-  if (p != nullptr) {
-    ::memmove(m_ptr, p, size() * sizeof(value_type));
-
-    ut::delete_arr(p);
+  auto storage = ut::make_shared<value_type[]>(UT_NEW_THIS_FILE_PSI_KEY, n);
+  if (!empty()) {
+    ::memmove(storage.get(), data(), size() * sizeof(value_type));
   }
+  m_ptr = std::move(storage);
+  m_reserved = n;
+  ut_ad(size() < capacity());
 }
 
 /**
@@ -261,7 +255,7 @@ void ReadView::ids_t::assign(const value_type *start, const value_type *end) {
 
   ut_ad(size() == n);
 
-  ::memmove(m_ptr, start, size() * sizeof(value_type));
+  ::memmove(data(), start, size() * sizeof(value_type));
 }
 
 /**
@@ -273,7 +267,7 @@ void ReadView::ids_t::push_back(value_type value) {
     reserve(size() * 2);
   }
 
-  m_ptr[m_size++] = value;
+  data()[m_size++] = value;
   ut_ad(size() <= capacity());
 }
 
@@ -376,8 +370,8 @@ void ReadView::copy_trx_ids(const trx_ids_t &trx_ids) {
     --size;
   }
 
+  m_ids.clear();
   if (size == 0) {
-    m_ids.clear();
     return;
   }
 
@@ -457,9 +451,10 @@ void ReadView::copy_trx_ids(const trx_ids_t &trx_ids) {
 /**
 Opens a read view where exactly the transactions serialized before this
 point in time are seen in the view.
-@param id               Creator transaction id */
+@param id               Creator transaction id
+@param donor            Optional ID-less view from this critical section */
 
-void ReadView::prepare(trx_id_t id) {
+void ReadView::prepare(trx_id_t id, const ReadView *donor) {
   ut_ad(!m_cloned);
   ut_ad(trx_sys_mutex_own());
 
@@ -471,7 +466,11 @@ void ReadView::prepare(trx_id_t id) {
 
   ut_a(m_low_limit_no <= m_low_limit_id);
 
-  if (!trx_sys->rw_trx_ids.empty()) {
+  if (donor != nullptr && id == 0) {
+    ut_ad(donor->m_creator_trx_id == 0);
+    ut_ad(donor->m_ids.size() == trx_sys->rw_trx_ids.size());
+    m_ids.share(donor->m_ids);
+  } else if (!trx_sys->rw_trx_ids.empty()) {
     copy_trx_ids(trx_sys->rw_trx_ids);
   } else {
     m_ids.clear();
@@ -545,22 +544,34 @@ void MVCC::view_open(ReadView *&view, trx_t *trx) {
     }
   }
 
-  trx_sys_mutex_enter();
+  struct Open {
+    ReadView **slot;
+    trx_id_t id;
+  };
+  alignas(ut::INNODB_CACHE_LINE_SIZE) static ut::Batch<Open> opens;
 
-  if (view != nullptr) {
-    UT_LIST_REMOVE(m_views, view);
-
-  } else {
-    view = get_view();
-  }
-
-  if (view != nullptr) {
-    view->prepare(trx->id);
-
-    view_add(view);
-  }
-
-  trx_sys_mutex_exit();
+  /* The active ID set cannot change within one drain. Serialization
+  numbers can advance independently, so each view samples its own limits.
+  Keep small arrays private to reuse their existing capacity. */
+  const ReadView *donor = nullptr;
+  opens.run(
+      trx_sys->mutex, {&view, trx->id},
+      [this, &donor](Open request) {
+        auto &target = *request.slot;
+        if (target != nullptr) {
+          UT_LIST_REMOVE(m_views, target);
+        } else {
+          target = get_view();
+        }
+        if (target != nullptr) {
+          target->prepare(request.id, donor);
+          view_add(target);
+          if (request.id == 0 && trx_sys->rw_trx_ids.size() >= MIN_TRX_IDS) {
+            donor = target;
+          }
+        }
+      },
+      UT_LOCATION_HERE);
 }
 
 /**

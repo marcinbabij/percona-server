@@ -1,0 +1,80 @@
+--disable_query_log
+CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB;
+INSERT INTO t WITH RECURSIVE seq AS (
+  SELECT 1 AS id UNION ALL SELECT id+1 FROM seq WHERE id < 40
+) SELECT id, 0 FROM seq;
+
+# Leave more than one minimum-sized ID array active.
+--let $i=1
+while ($i <= 40) {
+  --connect(w$i,localhost,root,,)
+  START TRANSACTION;
+  --eval UPDATE t SET v=1 WHERE id=$i
+  --inc $i
+}
+
+--let $i=1
+while ($i <= 16) {
+  --connect(r$i,localhost,root,,)
+  SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+  --inc $i
+}
+--let $i=1
+while ($i <= 16) {
+  --connection r$i
+  --send START TRANSACTION WITH CONSISTENT SNAPSHOT
+  --inc $i
+}
+--let $i=1
+while ($i <= 16) {
+  --connection r$i
+  --reap
+  --inc $i
+}
+
+# Change the first eight IDs. Reusing an array still owned by an older
+# view would expose some of those commits to the original readers.
+--let $i=1
+while ($i <= 8) {
+  --connection w$i
+  COMMIT;
+  --disconnect w$i
+  --connection r$i
+  COMMIT;
+  --inc $i
+}
+--let $i=1
+while ($i <= 8) {
+  --connection r$i
+  START TRANSACTION WITH CONSISTENT SNAPSHOT;
+  --inc $i
+}
+--let $i=9
+while ($i <= 40) {
+  --connection w$i
+  COMMIT;
+  --disconnect w$i
+  --inc $i
+}
+
+# Promote each reader. Its new row is private and must be visible to it.
+--let $i=1
+while ($i <= 16) {
+  --connection r$i
+  --eval INSERT INTO t VALUES (100+$i, 10)
+  --let $expected=10
+  if ($i <= 8) {
+    --let $expected=18
+  }
+  --let $sum=`SELECT SUM(v) FROM t`
+  if ($sum != $expected) {
+    --die Reader $i saw $sum instead of $expected
+  }
+  ROLLBACK;
+  --disconnect r$i
+  --inc $i
+}
+--connection default
+SELECT SUM(v) AS committed FROM t;
+DROP TABLE t;
+--enable_query_log

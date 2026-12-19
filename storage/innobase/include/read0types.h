@@ -35,6 +35,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #define read0types_h
 
 #include <algorithm>
+#include <memory>
 #include "dict0mem.h"
 
 #include "mem0mem.h"
@@ -56,10 +57,6 @@ class ReadView {
     Constructor */
     ids_t() : m_ptr(), m_size(), m_reserved() {}
 
-    /**
-    Destructor */
-    ~ids_t() { ut::delete_arr(m_ptr); }
-
     /** Try and increase the size of the array. Old elements are copied across.
     It is a no-op if n is < current size.
     @param n            Make space for n elements */
@@ -76,7 +73,22 @@ class ReadView {
 
     /**
     Reset the size to 0 */
-    void clear() { resize(0); }
+    void clear() {
+      resize(0);
+      /* Only view creation under trx_sys->mutex can create another
+      owner. A reused view must not overwrite another snapshot. */
+      if (m_ptr.use_count() > 1) {
+        m_ptr.reset();
+        m_reserved = 0;
+      }
+    }
+
+    /** Share an immutable array until either view is reused. */
+    void share(const ids_t &other) {
+      m_ptr = other.m_ptr;
+      m_size = other.m_size;
+      m_reserved = other.m_reserved;
+    }
 
     /**
     @return the capacity of the array in elements */
@@ -117,11 +129,14 @@ class ReadView {
 
     /**
     @return a pointer to the start of the array */
-    trx_id_t *data() { return (m_ptr); }
+    trx_id_t *data() {
+      ut_ad(m_ptr.use_count() <= 1);
+      return m_ptr.get();
+    }
 
     /**
     @return a const pointer to the start of the array */
-    const trx_id_t *data() const { return (m_ptr); }
+    const trx_id_t *data() const { return m_ptr.get(); }
 
     /**
     @return the number of elements in the array */
@@ -138,7 +153,7 @@ class ReadView {
 
    private:
     /** Memory for the array */
-    value_type *m_ptr;
+    std::shared_ptr<value_type[]> m_ptr;
 
     /** Number of active elements in the array */
     ulint m_size;
@@ -279,8 +294,9 @@ class ReadView {
   /**
   Opens a read view where exactly the transactions serialized before this
   point in time are seen in the view.
-  @param id             Creator transaction id */
-  inline void prepare(trx_id_t id);
+  @param id             Creator transaction id
+  @param donor          Optional ID-less view from this critical section */
+  inline void prepare(trx_id_t id, const ReadView *donor = nullptr);
 
   /**
   Copy state from another view. Must call copy_complete() to finish.
