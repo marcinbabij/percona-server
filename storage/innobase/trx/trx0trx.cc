@@ -1368,15 +1368,14 @@ static void trx_sys_batch(trx_t *trx) {
                                            std::memory_order_acq_rel)) {
     }
 
-    /* The first waiter always enters. Later waiters can finish privately. */
-    if (mine.next != nullptr) {
-      for (auto spins = srv_n_spin_wait_rounds; spins > 0; --spins) {
-        if (mine.done.load(std::memory_order_acquire)) return;
-        ut_delay(ut::random_from_interval_fast(0, srv_spin_wait_delay));
-      }
-      std::this_thread::yield();
+    /* The first waiter can also finish while another holder is draining.
+    Keep the wait bounded even when no other holder checks this queue. */
+    for (auto spins = srv_n_spin_wait_rounds; spins > 0; --spins) {
       if (mine.done.load(std::memory_order_acquire)) return;
+      ut_delay(ut::random_from_interval_fast(0, srv_spin_wait_delay));
     }
+    if (mine.next != nullptr) std::this_thread::yield();
+    if (mine.done.load(std::memory_order_acquire)) return;
     trx_sys_mutex_enter();
   }
 
