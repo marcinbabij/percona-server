@@ -1188,6 +1188,35 @@ retry:
     return wait_stats;
   }
 
+  /* Use the same idle signal as Log_thread_waiting. Try just one write
+  and one flush. Do not queue for either mutex. Actual I/O may block.
+  The normal wait path below rechecks both watermarks and mode changes. */
+  if (from_commit && (!log_write_to_file_requests_are_frequent(log) ||
+                      srv_cpu_usage.utime_abs < srv_log_spin_cpu_abs_lwm)) {
+    if (log.write_lsn.load() < end_lsn &&
+        log_writer_mutex_enter_nowait(log) == 0) {
+      if (!log.writer_threads_paused.load() && log_writer_is_active() &&
+          log.write_lsn.load() < end_lsn) {
+        log_advance_ready_for_write_lsn(log);
+        const auto ready = log_buffer_ready_for_write_lsn(log);
+        if (ready >= end_lsn) {
+          log_writer_write_buffer(log, ready);
+        }
+      }
+      log_writer_mutex_exit(log);
+    }
+
+    if (flush_to_disk && log.flushed_to_disk_lsn.load() < end_lsn &&
+        log.write_lsn.load() >= end_lsn &&
+        log_flusher_mutex_enter_nowait(log) == 0) {
+      if (!log.writer_threads_paused.load() &&
+          log.flushed_to_disk_lsn.load() < end_lsn) {
+        log_flush_low(log);
+      }
+      log_flusher_mutex_exit(log);
+    }
+  }
+
   /* the log writer threads are working for high concurrency scale */
   if (flush_to_disk) {
     if (log.flushed_to_disk_lsn.load() >= end_lsn) {

@@ -262,7 +262,7 @@ inline lsn_t log_buffer_flush_order_lag(const log_t &log) {
 }
 
 /** Advances log.buf_ready_for_write_lsn using links in the recent written
-buffer. It's used by the log writer thread only.
+buffer. The caller must own the log writer mutex.
 @param[in]	log	redo log */
 void log_advance_ready_for_write_lsn(log_t &log);
 
