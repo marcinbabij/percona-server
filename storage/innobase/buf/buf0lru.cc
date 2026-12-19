@@ -55,6 +55,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "srv0start.h"
 #include "sync0rw.h"
 #include "trx0trx.h"
+#include "ut0batch.h"
 #include "ut0byte.h"
 #include "ut0rnd.h"
 
@@ -1214,60 +1215,54 @@ The block is taken off the free list.  If it is empty, returns NULL.
 @param[in]      buf_pool        buffer pool instance
 @return a free control block, or NULL if the buf_block->free list is empty */
 buf_block_t *buf_LRU_get_free_only(buf_pool_t *buf_pool) {
-  buf_block_t *block;
+  static ut::Cacheline_aligned<ut::Batch<buf_block_t **>>
+      pops[MAX_BUFFER_POOLS];
+  buf_block_t *block = nullptr;
+  do {
+    pops[buf_pool_index(buf_pool)].run(
+        buf_pool->free_list_mutex, &block,
+        [buf_pool](buf_block_t **result) {
+          if (*result != nullptr) {
+            UT_LIST_ADD_LAST(buf_pool->withdraw, &(*result)->page);
+            ut_d((*result)->in_withdraw_list = true);
+          }
+          *result = reinterpret_cast<buf_block_t *>(
+              UT_LIST_GET_FIRST(buf_pool->free));
+          if (*result == nullptr) return;
 
-  mutex_enter(&buf_pool->free_list_mutex);
+          auto *page = &(*result)->page;
+          ut_ad(page->in_free_list);
+          ut_d(page->in_free_list = false);
+          ut_ad(!page->in_flush_list);
+          ut_ad(!page->in_LRU_list);
+          ut_a(!buf_page_in_file(page));
+          UT_LIST_REMOVE(buf_pool->free, page);
+        },
+        UT_LOCATION_HERE);
+    if (block == nullptr) return nullptr;
+  } while (buf_get_withdraw_depth(buf_pool) &&
+           buf_block_will_withdrawn(buf_pool, block));
 
-  block = reinterpret_cast<buf_block_t *>(UT_LIST_GET_FIRST(buf_pool->free));
+  /* No adaptive hash index entries may point to
+  a free block. */
+  block->ahi.assert_empty();
 
-  while (block != nullptr) {
-    ut_ad(block->page.in_free_list);
-    ut_d(block->page.in_free_list = false);
-    ut_ad(!block->page.in_flush_list);
-    ut_ad(!block->page.in_LRU_list);
-    ut_a(!buf_page_in_file(&block->page));
-    UT_LIST_REMOVE(buf_pool->free, &block->page);
-    mutex_exit(&buf_pool->free_list_mutex);
+  buf_block_set_state(block, BUF_BLOCK_READY_FOR_USE);
 
-    if (!buf_get_withdraw_depth(buf_pool) ||
-        !buf_block_will_withdrawn(buf_pool, block)) {
-      /* found valid free block */
-      /* No adaptive hash index entries may point to
-      a free block. */
-      block->ahi.assert_empty();
+  UNIV_MEM_ALLOC(block->frame, UNIV_PAGE_SIZE);
 
-      buf_block_set_state(block, BUF_BLOCK_READY_FOR_USE);
+  ut_ad(buf_pool_from_block(block) == buf_pool);
 
-      UNIV_MEM_ALLOC(block->frame, UNIV_PAGE_SIZE);
-
-      ut_ad(buf_pool_from_block(block) == buf_pool);
-
-      /* Initialize latches on first use. The block has just been removed from
-      the free list and is owned exclusively by this thread, so this access is
-      race-free; the prior thread's initialization (if any) is visible through
-      the free_list_mutex handoff. No mutex protects this access - exclusive
-      ownership does, hence a relaxed load. (The flag is std::atomic only for
-      the lock-free I_S buffer-page scanner; see buf0buf.h.) */
-      ut_ad(buf_block_get_state(block) == BUF_BLOCK_READY_FOR_USE);
-      ut_ad(!block->page.in_free_list);
-      if (!block->latches_initialized.load(std::memory_order_relaxed)) {
-        buf_block_lazy_init_latches(block);
-      }
-
-      return (block);
-    }
-
-    /* This should be withdrawn */
-    mutex_enter(&buf_pool->free_list_mutex);
-    UT_LIST_ADD_LAST(buf_pool->withdraw, &block->page);
-    ut_d(block->in_withdraw_list = true);
-
-    block = reinterpret_cast<buf_block_t *>(UT_LIST_GET_FIRST(buf_pool->free));
+  /* Free list handoff and batch completion publish any prior latch
+  initialization. Exclusive ownership permits a relaxed load. The flag
+  is atomic for the lock-free I_S buffer-page scanner (see buf0buf.h). */
+  ut_ad(buf_block_get_state(block) == BUF_BLOCK_READY_FOR_USE);
+  ut_ad(!block->page.in_free_list);
+  if (!block->latches_initialized.load(std::memory_order_relaxed)) {
+    buf_block_lazy_init_latches(block);
   }
 
-  mutex_exit(&buf_pool->free_list_mutex);
-
-  return (block);
+  return block;
 }
 
 /** Checks how much of buf_pool is occupied by non-data objects like
