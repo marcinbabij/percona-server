@@ -1545,26 +1545,27 @@ which case still the trx->no is assigned.
 @param[in,out]  trx   the modified transaction
 @return true if added to the serialisation_list (non read-only trx) */
 static inline bool trx_add_to_serialisation_list(trx_t *trx) {
-  trx_sys_serialisation_mutex_enter();
+  alignas(ut::INNODB_CACHE_LINE_SIZE) static ut::Batch<trx_t *> additions;
+  const auto assign = [](trx_t *writer) {
+    ut_ad(trx_sys_serialisation_mutex_own());
+    writer->no = trx_sys_allocate_trx_no();
+    ut_d(trx_sys->rw_max_trx_no = writer->no);
 
-  trx->no = trx_sys_allocate_trx_no();
+    if (!writer->read_only) {
+      UT_LIST_ADD_LAST(trx_sys->serialisation_list, writer);
+      if (UT_LIST_GET_LEN(trx_sys->serialisation_list) == 1) {
+        trx_sys->serialisation_min_trx_no.store(writer->no);
+      }
+    }
+  };
 
-  /* Update the latest transaction number. */
-  ut_d(trx_sys->rw_max_trx_no = trx->no);
-
-  if (trx->read_only) {
-    trx_sys_serialisation_mutex_exit();
-    return false;
+  if (trx_can_delegate(trx)) {
+    additions.run(trx_sys->serialisation_mutex, trx, assign, UT_LOCATION_HERE);
+  } else {
+    IB_mutex_guard guard(&trx_sys->serialisation_mutex, UT_LOCATION_HERE);
+    assign(trx);
   }
-
-  UT_LIST_ADD_LAST(trx_sys->serialisation_list, trx);
-
-  if (UT_LIST_GET_LEN(trx_sys->serialisation_list) == 1) {
-    trx_sys->serialisation_min_trx_no.store(trx->no);
-  }
-
-  trx_sys_serialisation_mutex_exit();
-  return true;
+  return !trx->read_only;
 }
 
 /** Erases transaction from the serialisation_list. Caller must have
@@ -1573,14 +1574,10 @@ acquired trx_sys->serialisation_mutex prior to calling this function.
 static inline void trx_erase_from_serialisation_list_low(trx_t *trx) {
   ut_ad(trx_sys_serialisation_mutex_own());
 
+  const bool oldest = UT_LIST_GET_FIRST(trx_sys->serialisation_list) == trx;
   UT_LIST_REMOVE(trx_sys->serialisation_list, trx);
-
-  if (UT_LIST_GET_LEN(trx_sys->serialisation_list) > 0) {
-    trx_sys->serialisation_min_trx_no.store(
-        UT_LIST_GET_FIRST(trx_sys->serialisation_list)->no);
-
-  } else {
-    trx_sys->serialisation_min_trx_no.store(trx_sys_get_next_trx_id_or_no());
+  if (oldest) {
+    trx_sys->serialisation_min_trx_no.store(trx_sys_oldest_trx_no());
   }
 }
 
@@ -2017,7 +2014,11 @@ static void trx_release_impl_and_expl_locks(trx_t *trx, bool serialised) {
   changes of this transaction are invisible, but related undo records could
   become purged (because trx->no would no longer protect them). */
 
-  if (serialised) {
+  if (serialised && !gtid_desc.m_is_set && trx_can_delegate(trx)) {
+    alignas(ut::INNODB_CACHE_LINE_SIZE) static ut::Batch<trx_t *> removals;
+    removals.run(trx_sys->serialisation_mutex, trx,
+                 trx_erase_from_serialisation_list_low, UT_LOCATION_HERE);
+  } else if (serialised) {
     trx_sys_serialisation_mutex_enter();
 
     /* Add GTID to be persisted to disk table. It must be done ...
