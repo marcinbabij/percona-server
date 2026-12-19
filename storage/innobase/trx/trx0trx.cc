@@ -1898,9 +1898,8 @@ static void trx_erase_lists(trx_t *trx) {
   DEBUG_SYNC_C("after_trx_erase_lists");
 }
 
-/** Remove ordinary writers together. Every list update still holds
-trx_sys->mutex. The caller retains the transaction until completion.
-@param[in,out] trx  Active writer without a read view */
+/** Remove an eligible writer from the active lists before releasing locks.
+The owner retains its transaction and request until removal completes. */
 static void trx_erase_batch(trx_t *trx) {
   struct Request {
     trx_t *trx;
@@ -1913,18 +1912,14 @@ static void trx_erase_batch(trx_t *trx) {
   if (mutex_enter_nowait(&trx_sys->mutex) == 0) {
     trx_erase_lists(trx);
   } else {
-    auto *prev = pending.load(std::memory_order_relaxed);
-    do {
-      mine.next = prev;
-    } while (!pending.compare_exchange_weak(prev, &mine,
-                                            std::memory_order_acq_rel,
-                                            std::memory_order_relaxed));
+    mine.next = pending.load(std::memory_order_relaxed);
+    while (!pending.compare_exchange_weak(mine.next, &mine,
+                                           std::memory_order_acq_rel)) {
+    }
 
-    /* Someone is already trying to enter. Wait briefly on a private
-    flag, then use the normal InnoDB lock and wait-array path. */
-    if (prev != nullptr) {
-      const auto spins = srv_n_spin_wait_rounds;
-      for (uint32_t i = 0; i < spins; ++i) {
+    /* The first waiter always enters. Later waiters can finish privately. */
+    if (mine.next != nullptr) {
+      for (auto spins = srv_n_spin_wait_rounds; spins > 0; --spins) {
         if (mine.done.load(std::memory_order_acquire)) return;
         ut_delay(ut::random_from_interval_fast(0, srv_spin_wait_delay));
       }
@@ -1934,14 +1929,13 @@ static void trx_erase_batch(trx_t *trx) {
     trx_sys_mutex_enter();
   }
 
-  /* Take a finite batch. Only a thread holding TRX_SYS detaches it.
-  A fallback acquirer may find its own request already completed. */
+  /* Only the mutex owner detaches requests. Take one finite group. */
   if (pending.load(std::memory_order_relaxed) != nullptr) {
     auto *request = pending.exchange(nullptr, std::memory_order_acquire);
     while (request != nullptr) {
       auto *next = request->next;
       trx_erase_lists(request->trx);
-      /* The submitting thread can reuse its stack immediately. */
+      /* The caller can reuse its stack as soon as it sees completion. */
       request->done.store(true, std::memory_order_release);
       request = next;
     }
@@ -1956,8 +1950,9 @@ static bool trx_can_batch_removal(const trx_t *trx) {
 #endif
   return trx->id != 0 && trx->mysql_thd != nullptr &&
          trx->mysql_thd == current_thd && trx->read_view == nullptr &&
-         !trx->preallocated_id && !trx->read_only && !trx->internal && !trx->ddl_operation &&
-         !trx->is_recovered && trx->rsegs.m_redo.rseg != nullptr &&
+         !trx->preallocated_id && !trx->read_only && !trx->internal &&
+         !trx->ddl_operation && !trx->is_recovered &&
+         trx->rsegs.m_redo.rseg != nullptr &&
          trx->state.load(std::memory_order_relaxed) == TRX_STATE_ACTIVE;
 }
 
@@ -1980,21 +1975,20 @@ static void trx_release_impl_and_expl_locks(trx_t *trx, bool serialised) {
     gtid_persistor.get_gtid_info(trx, gtid_desc);
   }
 
-  if (trx_sys_latch_is_needed) {
-    /* Complete removal before the state transition releases implicit locks. */
-    if (trx_can_batch_removal(trx)) {
-      trx_erase_batch(trx);
-    } else {
-      trx_sys_mutex_enter();
-      if (trx->id > 0) {
-        trx_erase_lists(trx);
-      }
-      if (trx_state_eq(trx, TRX_STATE_PREPARED)) {
-        ut_a(trx_sys->n_prepared_trx > 0);
-        --trx_sys->n_prepared_trx;
-      }
-      trx_sys_mutex_exit();
+  /* Writers with update history still need the serialization mutex.
+  Keep their original admission order to limit rollback-segment contention. */
+  if (!serialised && trx_can_batch_removal(trx)) {
+    trx_erase_batch(trx);
+  } else if (trx_sys_latch_is_needed) {
+    trx_sys_mutex_enter();
+    if (trx->id > 0) {
+      trx_erase_lists(trx);
     }
+    if (trx_state_eq(trx, TRX_STATE_PREPARED)) {
+      ut_a(trx_sys->n_prepared_trx > 0);
+      --trx_sys->n_prepared_trx;
+    }
+    trx_sys_mutex_exit();
   }
 
   auto state_transition = [&]() {
