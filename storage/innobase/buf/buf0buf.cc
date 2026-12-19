@@ -86,6 +86,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "sync0sync.h"
 #include "sync0types.h"
 #include "trx0trx.h"
+#include "ut0batch.h"
 #include "ut0dbg.h"
 #include "ut0lst.h"
 #include "ut0mutex.h"
@@ -3369,13 +3370,14 @@ the buffer pool.
 void buf_page_make_young(buf_page_t *bpage) {
   buf_pool_t *buf_pool = buf_pool_from_bpage(bpage);
 
-  mutex_enter(&buf_pool->LRU_list_mutex);
-
-  ut_a(buf_page_in_file(bpage));
-
-  buf_LRU_make_block_young(bpage);
-
-  mutex_exit(&buf_pool->LRU_list_mutex);
+  static ut::Cacheline_aligned<ut::Batch<buf_page_t *>> moves[MAX_BUFFER_POOLS];
+  moves[buf_pool_index(buf_pool)].run(
+      buf_pool->LRU_list_mutex, bpage,
+      [](buf_page_t *page) {
+        ut_a(buf_page_in_file(page));
+        buf_LRU_make_block_young(page);
+      },
+      UT_LOCATION_HERE);
 }
 
 void buf_page_make_old(buf_page_t *bpage) {
@@ -5322,8 +5324,6 @@ buf_page_t *buf_page_init_for_read(ulint mode, const page_id_t &page_id,
 
     DEBUG_SYNC_C("buf_page_init_for_read_before_lru_add");
 
-    mutex_enter(&buf_pool->LRU_list_mutex);
-
     /* For a compressed page zip.data was set above, before the page
     became reachable through the page hash, so
     buf_page_belongs_to_unzip_LRU() already holds and buf_LRU_add_block()
@@ -5334,11 +5334,17 @@ buf_page_t *buf_page_init_for_read(ulint mode, const page_id_t &page_id,
     pre-narrowing code, which set zip.data only after buf_LRU_add_block()
     and therefore had to add the block to the unzip_LRU list explicitly
     afterwards; an explicit second add here would corrupt the list.) */
-    buf_LRU_add_block(bpage, true /* to old blocks */);
-
-    ut_ad(!page_size.is_compressed() || block->in_unzip_LRU_list);
-
-    mutex_exit(&buf_pool->LRU_list_mutex);
+    static ut::Cacheline_aligned<ut::Batch<buf_block_t *>>
+        additions[MAX_BUFFER_POOLS];
+    additions[buf_pool_index(buf_pool)].run(
+        buf_pool->LRU_list_mutex, block,
+        [](buf_block_t *incoming) {
+          ut_ad(incoming->page.was_io_fix_read());
+          buf_LRU_add_block(&incoming->page, true);
+          ut_ad(!incoming->page.size.is_compressed() ||
+                incoming->in_unzip_LRU_list);
+        },
+        UT_LOCATION_HERE);
   } else {
     /* Compressed-only page: a bare BUF_BLOCK_ZIP_PAGE descriptor with no
     uncompressed frame (and thus no frame rw-lock). It is initialized and
