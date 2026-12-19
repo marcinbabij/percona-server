@@ -34,6 +34,7 @@ Synchronous delegation of short latch-protected operations. */
 #include <cstdint>
 #include <thread>
 #include "scope_guard.h"
+#include "sync0rw.h"
 #include "ut0mutex.h"
 #include "ut0ut.h"
 
@@ -51,6 +52,15 @@ class Batch {
     run(
         arg, apply, [&] { return mutex.trylock(loc.filename, loc.line) == 0; },
         [&] { mutex_enter_inline(&mutex, loc); }, [&] { mutex.exit(); });
+  }
+
+  /** Run under exclusive ownership of the supplied rw-lock. */
+  template <typename Apply>
+  void run_x(rw_lock_t &latch, T arg, Apply apply, Location loc) {
+    run(
+        arg, apply, [&] { return rw_lock_x_lock_nowait(&latch, loc); },
+        [&] { rw_lock_x_lock_gen(&latch, 0, loc); },
+        [&] { rw_lock_x_unlock(&latch); });
   }
 
   template <typename Apply, typename Try, typename Lock, typename Unlock>

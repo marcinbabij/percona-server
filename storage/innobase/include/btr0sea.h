@@ -41,6 +41,9 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "ha0ha.h"
 #include "mtr0mtr.h"
 #include "rem0rec.h"
+#if !defined(UNIV_HOTBACKUP) && !defined(UNIV_LIBRARY)
+#include "ut0batch.h"
+#endif
 
 /** The search info struct in an index */
 struct btr_search_t {
@@ -113,6 +116,16 @@ class btr_search_sys_t {
     X-latched rwlock. Changes from nullptr to non-nullptr are done without any
     protection. Changes from non-null to a different non-null are prohibited. */
     std::atomic<buf_block_t *> free_block_for_heap;
+#if !defined(UNIV_HOTBACKUP) && !defined(UNIV_LIBRARY)
+    struct Deletion {
+      buf_block_t *block;
+      dict_index_t *index;
+      const rec_t *record;
+      btr_search_prefix_info_t prefix;
+      uint64_t hash;
+    };
+    ut::Batch<Deletion> deletions;
+#endif
   };
 
   /** Partitions of the AHI system. */

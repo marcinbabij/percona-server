@@ -1685,27 +1685,28 @@ void btr_search_update_hash_on_delete(btr_cur_t *cursor) {
       rec_hash(rec, Rec_offsets{}.compute(rec, index), prefix_info.n_fields,
                prefix_info.n_bytes, btr_hash_seed_for_record(index), index);
 
-  btr_search_x_lock(index, UT_LOCATION_HERE);
-  const auto table = btr_get_search_table(index);
-  block->ahi.validate();
+  /* The caller retains its page X-latch, so the record cannot move.
+  The partition is stable across AHI resizing, its hash table is not. */
+  auto &part = btr_get_search_part(index);
+  part.deletions.run_x(
+      part.latch, {block, index, rec, prefix_info, hash_value},
+      [](const auto &entry) {
+        auto &ahi = entry.block->ahi;
+        ahi.validate();
+        /* Disabling and re-enabling AHI drops the block's index. */
+        if (!btr_search_enabled || ahi.index == nullptr) return;
+        ut_a(ahi.index == entry.index);
+        ut_a(ahi.prefix_info.load() == entry.prefix);
 
-  /* After we acquire AHI latch we re-check the AHI is enabled, and was not
-  disabled and re-enabled in meantime (the block's index would be reset to
-  nullptr then). */
-  if (btr_search_enabled && block->ahi.index != nullptr) {
-    ut_a(block->ahi.index == index);
-    ut_a(block->ahi.prefix_info.load() == prefix_info);
-
-    if (ha_search_and_delete_if_found(table, hash_value, rec)) {
-      MONITOR_INC(MONITOR_ADAPTIVE_HASH_ROW_REMOVED);
-    } else {
-      MONITOR_INC(MONITOR_ADAPTIVE_HASH_ROW_REMOVE_NOT_FOUND);
-    }
-
-    block->ahi.validate();
-  }
-
-  btr_search_x_unlock(index);
+        const auto table = btr_get_search_table(entry.index);
+        if (ha_search_and_delete_if_found(table, entry.hash, entry.record)) {
+          MONITOR_INC(MONITOR_ADAPTIVE_HASH_ROW_REMOVED);
+        } else {
+          MONITOR_INC(MONITOR_ADAPTIVE_HASH_ROW_REMOVE_NOT_FOUND);
+        }
+        ahi.validate();
+      },
+      UT_LOCATION_HERE);
 }
 
 void btr_search_update_hash_node_on_insert(btr_cur_t *cursor) {
