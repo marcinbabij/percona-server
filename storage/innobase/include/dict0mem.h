@@ -54,6 +54,9 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "hash0hash.h"
 #include "sync0rw.h"
 #include "trx0types.h"
+#if !defined(UNIV_HOTBACKUP) && !defined(UNIV_LIBRARY)
+#include "ut0batch.h"
+#endif
 #include "ut0byte.h"
 #include "ut0mem.h"
 #include "ut0rnd.h"
@@ -2358,6 +2361,13 @@ detect this and will eventually quit sooner. */
 
   /** Mutex protecting the persisted autoincrement counter. */
   ib_mutex_t *autoinc_persisted_mutex;
+#if !defined(UNIV_HOTBACKUP) && !defined(UNIV_LIBRARY)
+  struct AutoincUpdate {
+    uint64_t value;
+    bool &log;
+  };
+  ut::Batch<AutoincUpdate> autoinc_updates;
+#endif
 
   /** Autoinc counter value that has been persisted in redo logs or
   DDTableBuffer. It's mainly used when we want to write counter back

@@ -717,6 +717,7 @@ static void dict_table_autoinc_alloc(void *table_void) {
   ut_a(table->autoinc_mutex != nullptr);
   mutex_create(LATCH_ID_AUTOINC, table->autoinc_mutex);
 
+  new (&table->autoinc_updates) decltype(table->autoinc_updates){};
   table->autoinc_persisted_mutex =
       ut::new_withkey<ib_mutex_t>(UT_NEW_THIS_FILE_PSI_KEY);
   ut_a(table->autoinc_persisted_mutex != nullptr);
@@ -760,11 +761,11 @@ void dict_table_autoinc_initialize(dict_table_t *table, uint64_t value) {
   table->autoinc = value;
 }
 
-bool dict_table_autoinc_log(dict_table_t *table, uint64_t value, mtr_t *mtr) {
-  bool log = false;
-
-  mutex_enter(table->autoinc_persisted_mutex);
-
+/** Decide redo ownership under the persisted counter mutex. Only
+the requesting thread may append to its own mini-transaction. */
+static void dict_table_advance_autoinc(dict_table_t *table, uint64_t value,
+                                       bool &log) {
+  ut_ad(mutex_own(table->autoinc_persisted_mutex));
   if (table->autoinc_persisted < value) {
     dict_table_autoinc_persisted_update(table, value);
 
@@ -795,8 +796,16 @@ bool dict_table_autoinc_log(dict_table_t *table, uint64_t value, mtr_t *mtr) {
 
     log = true;
   }
+}
 
-  mutex_exit(table->autoinc_persisted_mutex);
+bool dict_table_autoinc_log(dict_table_t *table, uint64_t value, mtr_t *mtr) {
+  bool log = false;
+  table->autoinc_updates.run(
+      *table->autoinc_persisted_mutex, {value, log},
+      [table](dict_table_t::AutoincUpdate entry) {
+        dict_table_advance_autoinc(table, entry.value, entry.log);
+      },
+      UT_LOCATION_HERE);
 
   if (log) {
     PersistentTableMetadata metadata(table->id, table->version);
