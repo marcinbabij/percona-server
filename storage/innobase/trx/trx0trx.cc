@@ -64,6 +64,8 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "trx0undo.h"
 #include "trx0xa.h"
 #include "usr0sess.h"
+#include "ut0cpu_cache.h"
+#include "ut0flat_combiner.h"
 #include "ut0new.h"
 #include "ut0pool.h"
 #include "ut0vec.h"
@@ -1184,12 +1186,11 @@ static trx_rseg_t *get_next_redo_rseg_from_undo_spaces() {
 
   static std::atomic<ulint> rseg_counter{0};
   trx_rseg_t *rseg = nullptr;
-  ulint current = rseg_counter;
-
+  /* Consume a global position even for an inactive undo space. Reusing the
+  next position locally would favor its successor (Bug #32173457).
+  The next caller must not reissue the position used by a retry. */
   while (rseg == nullptr) {
-    /* Increment the static redo_rseg_slot so the next call from any thread
-    starts with the next rseg. */
-    rseg_counter.fetch_add(1);
+    const auto current = rseg_counter.fetch_add(1);
 
     /* Traverse the rsegs like this: (space, rseg_id)
     (0,0), (1,0), ... (n,0), (0,1), (1,1), ... (n,1), ... */
@@ -1197,8 +1198,6 @@ static trx_rseg_t *get_next_redo_rseg_from_undo_spaces() {
         current % (target_rollback_segments * target_undo_tablespaces);
     ulint spaces_slot = window % target_undo_tablespaces;
     ulint rseg_slot = window / target_undo_tablespaces;
-
-    current++;
 
     undo_space = undo::spaces->at(spaces_slot);
 
@@ -1216,7 +1215,7 @@ static trx_rseg_t *get_next_redo_rseg_from_undo_spaces() {
     ut_ad(target_rollback_segments <= undo_space->rsegs()->size());
 
     /* Check again with a shared lock. */
-    rseg = undo_space->get_active(rseg_slot);
+    rseg = undo_space->get_active(rseg_slot, target_rollback_segments);
     if (rseg == nullptr) {
       continue;
     }
@@ -1349,6 +1348,63 @@ void trx_assign_rseg_temp(trx_t *trx) {
   }
 }
 
+/** Can this session delegate an active-list operation? */
+static bool trx_can_delegate(const trx_t *trx) {
+#ifdef ENABLED_DEBUG_SYNC
+  /* A peer would run session-specific sync actions on the wrong THD. */
+  if (debug_sync_C_callback_ptr != nullptr) return false;
+#endif
+  return
+      /* Background and detached transactions can match a null current_thd. */
+      trx->mysql_thd != nullptr &&
+      /* A high-priority transaction can roll back another session's victim. */
+      trx->mysql_thd == current_thd &&
+      /* Keep dictionary work outside the foreground queues. */
+      !trx->ddl_operation;
+}
+
+/** Publish a new writer or promote a reader. ID allocation and list
+insertion must remain indivisible with respect to read view creation.
+@param[in,out] trx Writer with its durable rollback segment assigned
+@param[in] promote True for an active transaction acquiring a writer ID */
+static void trx_register_writer(trx_t *trx, bool promote) {
+  struct Registration {
+    trx_t *trx;
+    bool promote;
+  };
+
+  DEBUG_SYNC_C("trx_sys_before_assign_id");
+  static constexpr auto publish = [](Registration entry) {
+    auto *writer = entry.trx;
+    /* A concurrent snapshot clone may preallocate the donor's ID.
+    Inspect it only here, after acquiring trx_sys->mutex. */
+    trx_assign_id_for_rw(writer);
+    ut_ad(writer->rsegs.m_redo.rseg != nullptr || srv_read_only_mode ||
+          srv_force_recovery >= SRV_FORCE_NO_TRX_UNDO);
+
+    if (entry.promote && MVCC::is_view_active(writer->read_view) &&
+        !writer->read_view->is_cloned()) {
+      MVCC::set_view_creator_trx_id(writer->read_view, writer->id);
+    }
+    trx_add_to_rw_trx_list(writer);
+    if (!entry.promote) {
+      writer->state.store(TRX_STATE_ACTIVE, std::memory_order_relaxed);
+      ut_ad(trx_sys_validate_trx_list());
+    }
+  };
+
+  if (trx_can_delegate(trx)) {
+    static ut::Cacheline_aligned<ut::Flat_combiner<Registration, publish>> starts;
+    starts.run(trx_sys->mutex, {trx, promote}, UT_LOCATION_HERE);
+  } else {
+    IB_mutex_guard guard(&trx_sys->mutex, UT_LOCATION_HERE);
+    publish({trx, promote});
+  }
+
+  /* Keep the shard latch out of the trx_sys critical section. */
+  trx_sys_rw_trx_add(trx);
+}
+
 /** Starts a transaction. */
 static void trx_start_low(
     trx_t *trx,      /*!< in: transaction */
@@ -1451,26 +1507,7 @@ static void trx_start_low(
       (trx->mysql_thd == nullptr || read_write || trx->ddl_operation)) {
     trx_assign_rseg_durable(trx);
 
-    /* Temporary rseg is assigned only if the transaction
-    updates a temporary table */
-    DEBUG_SYNC_C("trx_sys_before_assign_id");
-
-    trx_sys_mutex_enter();
-
-    trx_assign_id_for_rw(trx);
-
-    ut_ad(trx->rsegs.m_redo.rseg != nullptr || srv_read_only_mode ||
-          srv_force_recovery >= SRV_FORCE_NO_TRX_UNDO);
-
-    trx_add_to_rw_trx_list(trx);
-
-    trx->state.store(TRX_STATE_ACTIVE, std::memory_order_relaxed);
-
-    ut_ad(trx_sys_validate_trx_list());
-
-    trx_sys_mutex_exit();
-
-    trx_sys_rw_trx_add(trx);
+    trx_register_writer(trx, false);
 
   } else {
     trx->id = 0;
@@ -1512,26 +1549,27 @@ which case still the trx->no is assigned.
 @param[in,out]  trx   the modified transaction
 @return true if added to the serialisation_list (non read-only trx) */
 static inline bool trx_add_to_serialisation_list(trx_t *trx) {
-  trx_sys_serialisation_mutex_enter();
+  static constexpr auto assign = [](trx_t *writer) {
+    ut_ad(trx_sys_serialisation_mutex_own());
+    writer->no = trx_sys_allocate_trx_no();
+    ut_d(trx_sys->rw_max_trx_no = writer->no);
 
-  trx->no = trx_sys_allocate_trx_no();
+    if (!writer->read_only) {
+      UT_LIST_ADD_LAST(trx_sys->serialisation_list, writer);
+      if (UT_LIST_GET_LEN(trx_sys->serialisation_list) == 1) {
+        trx_sys->serialisation_min_trx_no.store(writer->no);
+      }
+    }
+  };
 
-  /* Update the latest transaction number. */
-  ut_d(trx_sys->rw_max_trx_no = trx->no);
-
-  if (trx->read_only) {
-    trx_sys_serialisation_mutex_exit();
-    return false;
+  if (trx_can_delegate(trx)) {
+    static ut::Cacheline_aligned<ut::Flat_combiner<trx_t *, assign>> additions;
+    additions.run(trx_sys->serialisation_mutex, trx, UT_LOCATION_HERE);
+  } else {
+    IB_mutex_guard guard(&trx_sys->serialisation_mutex, UT_LOCATION_HERE);
+    assign(trx);
   }
-
-  UT_LIST_ADD_LAST(trx_sys->serialisation_list, trx);
-
-  if (UT_LIST_GET_LEN(trx_sys->serialisation_list) == 1) {
-    trx_sys->serialisation_min_trx_no.store(trx->no);
-  }
-
-  trx_sys_serialisation_mutex_exit();
-  return true;
+  return !trx->read_only;
 }
 
 /** Erases transaction from the serialisation_list. Caller must have
@@ -1540,14 +1578,10 @@ acquired trx_sys->serialisation_mutex prior to calling this function.
 static inline void trx_erase_from_serialisation_list_low(trx_t *trx) {
   ut_ad(trx_sys_serialisation_mutex_own());
 
+  const bool oldest = UT_LIST_GET_FIRST(trx_sys->serialisation_list) == trx;
   UT_LIST_REMOVE(trx_sys->serialisation_list, trx);
-
-  if (UT_LIST_GET_LEN(trx_sys->serialisation_list) > 0) {
-    trx_sys->serialisation_min_trx_no.store(
-        UT_LIST_GET_FIRST(trx_sys->serialisation_list)->no);
-
-  } else {
-    trx_sys->serialisation_min_trx_no.store(trx_sys_get_next_trx_id_or_no());
+  if (oldest) {
+    trx_sys->serialisation_min_trx_no.store(trx_sys_oldest_trx_no());
   }
 }
 
@@ -1869,12 +1903,10 @@ static void trx_update_mod_tables_timestamp(trx_t *trx) /*!< in: transaction */
   trx->mod_tables.clear();
 }
 
-/**
-Erase the transaction from running transaction lists and serialization
-list. Active RW transaction list of a MVCC snapshot(ReadView::prepare)
-won't include this transaction after this call. All implicit locks are
-also released by this call as trx is removed from rw_trx_list.
-@param[in]      trx             Transaction to erase, must have an ID > 0 */
+/** Remove an assigned ID and, for durable writers, the list entry and view.
+The owner releases implicit locks and removes any serialization entry later.
+@pre The caller holds trx_sys->mutex.
+@param[in,out] trx Transaction with a nonzero ID. */
 static void trx_erase_lists(trx_t *trx) {
   ut_ad(trx->id > 0);
   ut_ad(trx_sys_mutex_own());
@@ -1898,6 +1930,11 @@ static void trx_erase_lists(trx_t *trx) {
   DEBUG_SYNC_C("after_trx_erase_lists");
 }
 
+/** Combine only the changes to the global active writer lists. Each owner
+must wait for its removal before changing state and releasing locks. */
+static ut::Cacheline_aligned<ut::Flat_combiner<trx_t *, trx_erase_lists>>
+    trx_removals;
+
 static void trx_release_impl_and_expl_locks(trx_t *trx, bool serialised) {
   check_trx_state(trx);
   ut_ad(trx_state_eq(trx, TRX_STATE_ACTIVE) ||
@@ -1918,23 +1955,20 @@ static void trx_release_impl_and_expl_locks(trx_t *trx, bool serialised) {
   }
 
   if (trx_sys_latch_is_needed) {
-    trx_sys_mutex_enter();
-  }
-
-  if (trx->id > 0) {
-    /* For consistent snapshot, we need to remove current
-    transaction from running transaction id list for mvcc
-    before doing commit and releasing locks. */
-    trx_erase_lists(trx);
-  }
-
-  if (trx_state_eq(trx, TRX_STATE_PREPARED)) {
-    ut_a(trx_sys->n_prepared_trx > 0);
-    --trx_sys->n_prepared_trx;
-  }
-
-  if (trx_sys_latch_is_needed) {
-    trx_sys_mutex_exit();
+    /* The owner still leaves the serialization list after the state
+    transition. Only erase the active ID and view here. */
+    if (trx_state_eq(trx, TRX_STATE_ACTIVE) && trx_can_delegate(trx)) {
+      trx_removals.run(trx_sys->mutex, trx, UT_LOCATION_HERE);
+    } else {
+      IB_mutex_guard guard(&trx_sys->mutex, UT_LOCATION_HERE);
+      if (trx->id > 0) {
+        trx_erase_lists(trx);
+      }
+      if (trx_state_eq(trx, TRX_STATE_PREPARED)) {
+        ut_a(trx_sys->n_prepared_trx > 0);
+        --trx_sys->n_prepared_trx;
+      }
+    }
   }
 
   auto state_transition = [&]() {
@@ -1979,7 +2013,14 @@ static void trx_release_impl_and_expl_locks(trx_t *trx, bool serialised) {
   changes of this transaction are invisible, but related undo records could
   become purged (because trx->no would no longer protect them). */
 
-  if (serialised) {
+  /* GTID persistence can drop and reacquire this mutex. Keep it on
+  the owner and outside any group of serialization-list removals. */
+  if (serialised && !gtid_desc.m_is_set && trx_can_delegate(trx)) {
+    static ut::Cacheline_aligned<
+        ut::Flat_combiner<trx_t *, trx_erase_from_serialisation_list_low>>
+        removals;
+    removals.run(trx_sys->serialisation_mutex, trx, UT_LOCATION_HERE);
+  } else if (serialised) {
     trx_sys_serialisation_mutex_enter();
 
     /* Add GTID to be persisted to disk table. It must be done ...
@@ -3524,21 +3565,7 @@ void trx_set_rw_mode(trx_t *trx) /*!< in/out: transaction that is RW */
 
   ut_ad(trx->rsegs.m_redo.rseg != nullptr);
 
-  DEBUG_SYNC_C("trx_sys_before_assign_id");
-
-  trx_sys_mutex_enter();
-
-  trx_assign_id_for_rw(trx);
-
-  /* So that we can see our own changes unless our view is a clone */
-  if (MVCC::is_view_active(trx->read_view) && !trx->read_view->is_cloned()) {
-    MVCC::set_view_creator_trx_id(trx->read_view, trx->id);
-  }
-  trx_add_to_rw_trx_list(trx);
-
-  trx_sys_mutex_exit();
-
-  trx_sys_rw_trx_add(trx);
+  trx_register_writer(trx, true);
 }
 
 void trx_kill_blocking(trx_t *trx) {
